@@ -636,8 +636,10 @@ class MacInteraction(BaseInteraction):
                 up, right, down, left = self.camera
                 key = (right if dx > 0 else left) if abs(dx) > abs(dy) else (down if dy > 0 else up)
                 amount = math.hypot(dx, dy) / (self.camera_step or 115)
-                pulses = max(1, min(3, round(amount)))
-                duration = min(.16, max(.02, .16 * amount / pulses)) if self.camera_step else .16
+                # A calibrated joystick step is the largest turn before the caller
+                # needs a fresh heading. Keep multi-pulse gestures for uncalibrated maps.
+                pulses = 1 if self.camera_step else max(1, min(3, round(amount)))
+                duration = min(.16, max(.02, .16 * amount)) if self.camera_step else .16
                 for _ in range(pulses):
                     if not self._hold((key,), duration) or not self._wait(.08, keyboard=True):
                         break

@@ -190,6 +190,12 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(self.events(), [(42, 'right', True), (42, 'right', False)])
         self.api.mouse.assert_not_called()
 
+    def test_calibrated_camera_waits_for_feedback_before_a_second_pulse(self):
+        self.device.camera_step = 300
+        with patch.object(self.device, '_wait', return_value=True):
+            self.device.move_relative(-600, 0)
+        self.assertEqual(self.events(), [(42, 'left', True), (42, 'left', False)])
+
     def test_focus_change_during_drag_releases_only_the_target(self):
         self.api.foreground.return_value = True
         def switch(action, *args, **kwargs):
