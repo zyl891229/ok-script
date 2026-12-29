@@ -208,6 +208,19 @@ class TestQuartz(unittest.TestCase):
             workspace.sharedWorkspace.return_value.frontmostApplication.return_value.processIdentifier.return_value = 20
             self.assertTrue(native.foreground(target))
 
+    def test_missing_active_app_requires_verified_target_before_retry(self):
+        from ok.device import macos_native as native
+        from ok.device.macos import MacFocusPending
+        target = Window(2, 20, 'demo', 'Demo', 'Demo', 'Main', (0, 0, 800, 600))
+        with patch.object(native, 'NSWorkspace') as workspace, patch.object(native, 'windows') as visible:
+            workspace.sharedWorkspace.return_value.frontmostApplication.return_value = None
+            visible.return_value = []
+            self.assertIsNone(native.foreground(target, report_transition=True))
+            visible.return_value = [target]
+            self.assertIsNone(native.foreground(target))
+            with self.assertRaises(MacFocusPending):
+                native.foreground(target, report_transition=True)
+
     def test_cgimage_with_padded_rows_to_bgr(self):
         from ok.device import macos_native as native
         q = native.Q

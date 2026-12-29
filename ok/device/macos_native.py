@@ -7,7 +7,7 @@ from AppKit import NSMakeRect, NSRunningApplication, NSWindow, NSWindowStyleMask
 from ApplicationServices import AXIsProcessTrusted
 from Foundation import NSActivityIdleDisplaySleepDisabled, NSActivityIdleSystemSleepDisabled, NSProcessInfo
 
-from ok.device.macos import Window
+from ok.device.macos import MacFocusPending, Window
 
 
 _power = threading.local()
@@ -217,13 +217,15 @@ def titled_content_height(width, height):
     return float(rect.size.height)
 
 
-def foreground(window):
+def foreground(window, *, report_transition=False):
     app = NSWorkspace.sharedWorkspace().frontmostApplication()
-    if not app:
-        return None
     # PID-scoped keyboard events reach the application's front window.
     first = next((w for w in windows() if w.pid == window.pid), None)
     if first is None or first.id != window.id or first.bundle_id != window.bundle_id or first.rect != window.rect:
+        return None
+    if not app:
+        if report_transition:
+            raise MacFocusPending("macOS has no foreground application during focus transition")
         return None
     return app.processIdentifier() == window.pid
 

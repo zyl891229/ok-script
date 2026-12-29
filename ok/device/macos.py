@@ -214,6 +214,10 @@ class MacFocusError(RuntimeError):
     """Foreground or pointer ownership changed during input."""
 
 
+class MacFocusPending(MacFocusError):
+    """The target is verified but NSWorkspace cannot yet report the active app."""
+
+
 class _GestureEnded(Exception):
     """Interrupt the shared drag loop so its release runs before the next action."""
 
@@ -281,9 +285,11 @@ class MacInteraction(BaseInteraction):
             if session is not None:
                 session.close()
 
-    def _reload_profile(self):
+    def _reload_profile(self, *, restoring=False):
         c = self.capture
-        if not c.connected() or not c.api.accessible() or c.api.foreground(c.window) is None:
+        if not restoring and self._session is not None:
+            self._guard()
+        elif not c.connected() or not c.api.accessible() or c.api.foreground(c.window) is None:
             raise InputBlocked('Cannot reload PlayCover for a stale or locked target')
         c.api.key(c.window.pid, ']', True, held={'cmd'})
         try:
@@ -298,8 +304,18 @@ class MacInteraction(BaseInteraction):
         if self._session is None:
             raise InputBlocked('PlayCover input requires an active task')
         if self._verify is None:
+            # A failed activation may roll back before enter_context returns.
+            # Cleanup must not run the task's frame callbacks a second time.
+            restoring = False
+
+            def reload():
+                nonlocal restoring
+                initial = not restoring
+                restoring = True
+                self._reload_profile(restoring=not initial)
+
             self._verify = self._session.enter_context(
-                mapping_session(self.profile, self.capture.window.bundle_id, self._reload_profile))
+                mapping_session(self.profile, self.capture.window.bundle_id, reload))
         else:
             self._verify()
 
@@ -356,6 +372,14 @@ class MacInteraction(BaseInteraction):
         front = self.capture.api.foreground(self.capture.window)
         return front is not None and (self.mode != 'foreground' or front)
 
+    def can_resume_input(self, cause):
+        """Only a workspace transition permits recovery to the PID keyboard backend."""
+        try:
+            front = self._input_focus(can_wait=False)
+        except MacFocusPending:
+            return False
+        return front or (isinstance(cause, MacFocusPending) and self.mode != 'foreground')
+
     def authorize(self, control):
         """Application policy hook, never applied to releases."""
 
@@ -369,14 +393,38 @@ class MacInteraction(BaseInteraction):
         held = {name for name, _ in self._held.values() if name != target}
         self.capture.api.key(self.capture.window.pid, target, down, held=held)
 
+    def _input_focus(self, *, can_wait):
+        c = self.capture
+        # Same polling budget as the desktop focus check. Never wait with a
+        # held gesture, or replay a pointer action computed from an older frame.
+        deadline = time.monotonic() + 1.0
+        while True:
+            self._check_task()
+            if not c.connected() or not c.api.accessible():
+                raise InputBlocked("macOS input unavailable: check target, lock state and Accessibility permission")
+            try:
+                front = c.api.foreground(c.window, report_transition=True)
+            except MacFocusPending:
+                if not can_wait or self.session_task is None or self.has_held_inputs or time.monotonic() >= deadline:
+                    raise
+                if c.exit_event.wait(.02):
+                    raise InputBlocked("Stopped during focus transition")
+                self.watch()
+                if time.monotonic() >= deadline:
+                    raise
+                continue
+            if front is None:
+                raise InputBlocked("Cannot verify the target process's front window")
+            return front
+
     def _guard(self, point=None):
         c = self.capture
-        self._check_task()
-        if not c.connected() or not c.api.accessible():
-            raise InputBlocked("macOS input unavailable: check target, lock state and Accessibility permission")
-        front = c.api.foreground(c.window)
-        if front is None:
-            raise InputBlocked("Cannot identify the foreground application")
+        try:
+            front = self._input_focus(can_wait=point is None)
+        except MacFocusPending as exc:
+            if point is not None or (self._button and not self._mapped_button):
+                raise MacFocusError("Cannot confirm foreground during pointer input") from exc
+            raise
         if self.mode == 'foreground' and not front:
             raise MacFocusError("macOS target lost focus")
         if point is not None and (self.mode == 'background' or not front or not c.api.uncovered(c.window, point)):

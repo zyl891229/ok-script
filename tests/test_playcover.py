@@ -214,6 +214,73 @@ class RoutingTests(unittest.TestCase):
             self.device.send_key('x')
         self.api.key.assert_not_called()
 
+    def test_transient_workspace_gap_rechecks_before_posting(self):
+        from ok.device.macos import MacFocusPending
+        self.api.foreground.side_effect = [MacFocusPending(), False, False]
+        with patch.object(self.device, 'watch') as watch:
+            self.device.send_key('x', 0)
+        watch.assert_called_once()
+        self.assertEqual(self.events(), [(42, 'f3', True), (42, 'f3', False)])
+        self.api.mouse.assert_not_called()
+        self.api.activate.assert_not_called()
+
+    def test_stop_during_workspace_gap_is_final(self):
+        from ok.device.macos import MacFocusPending
+        self.api.foreground.side_effect = MacFocusPending()
+        with patch.object(self.device, 'watch', side_effect=StopSignal()), self.assertRaises(StopSignal):
+            self.device.send_key('x')
+        self.api.key.assert_not_called()
+
+    def test_pointer_check_never_waits_or_resumes_to_background(self):
+        from ok.device.macos import MacFocusError, MacFocusPending
+        self.api.foreground.side_effect = MacFocusPending()
+        with patch.object(self.device, 'watch') as watch, self.assertRaises(MacFocusError) as interrupted:
+            self.device._guard((100, 100))
+        watch.assert_not_called()
+        self.api.foreground.side_effect = None
+        self.assertFalse(self.device.can_resume_input(interrupted.exception))
+        self.api.mouse.assert_not_called()
+
+    def test_reload_rechecks_workspace_but_teardown_skips_unknown_target(self):
+        from ok.device.macos import MacFocusPending
+        self.api.foreground.side_effect = [MacFocusPending(), False]
+        with patch('ok.device.macos.time.sleep'):
+            self.device._reload_profile()
+        self.assertEqual(self.events(), [(42, ']', True), (42, ']', False)])
+        self.api.foreground.side_effect = None
+        self.api.foreground.return_value = None
+        with self.assertRaises(InputBlocked):
+            self.device._reload_profile(restoring=True)
+        self.assertEqual(len(self.events()), 2)
+
+    def test_pending_focus_timeout_requires_recovery_without_posting(self):
+        from ok.device.macos import MacFocusPending
+        self.api.foreground.side_effect = MacFocusPending()
+        with patch('ok.device.macos.time.monotonic', side_effect=[0, 1]), self.assertRaises(MacFocusPending):
+            self.device.send_key_down('x')
+        self.api.key.assert_not_called()
+        self.api.foreground.side_effect = None
+        self.assertTrue(self.device.can_resume_input(MacFocusPending()))
+        self.assertFalse(self.device.can_resume_input(RuntimeError()))
+        self.device.mode = 'foreground'
+        self.assertFalse(self.device.can_resume_input(MacFocusPending()))
+
+    def test_workspace_gap_with_held_input_unwinds_without_replay(self):
+        from ok.device.macos import MacFocusPending
+        self.api.foreground.side_effect = [False, False, MacFocusPending()]
+        with self.assertRaises(MacFocusPending):
+            self.device.send_key('x', .01)
+        self.assertEqual(self.events(), [(42, 'f3', True), (42, 'f3', False)])
+        self.assertFalse(self.device.has_held_inputs)
+
+    def test_target_lost_during_workspace_gap_stops_before_retry(self):
+        from ok.device.macos import MacFocusPending
+        self.api.foreground.side_effect = [MacFocusPending(), False]
+        with patch.object(self.device, 'watch', side_effect=lambda: setattr(self.api.windows, 'return_value', [])):
+            with self.assertRaises(InputBlocked):
+                self.device.send_key('x', 0)
+        self.api.key.assert_not_called()
+
     def test_holding_during_pause_releases_and_preserves_the_task(self):
         def pause(*args, **kwargs):
             self.task.executor.paused = True
