@@ -122,6 +122,7 @@ def bind(device, spec, exit_event):
     return capture, interaction(capture, mode=spec.get('input_mode', 'foreground'),
                                 bindings=spec.get('bindings'), profile=spec.get('profile'),
                                 camera=spec.get('camera'), movement=spec.get('movement'),
+                                camera_step=spec.get('camera_step'),
                                 foreground_keys=spec.get('foreground_keys', ()))
 
 
@@ -220,7 +221,7 @@ class _GestureEnded(Exception):
 class MacInteraction(BaseInteraction):
     """Keep keyboard events PID-scoped. Only a verified foreground target accepts pointer input."""
     def __init__(self, capture, mode='foreground', bindings=None, *, profile=None, camera=None,
-                 movement=None, foreground_keys=()):
+                 movement=None, foreground_keys=(), camera_step=None):
         super().__init__(capture)
         if mode not in ('foreground', 'auto', 'background'):
             raise ValueError("Invalid macOS input_mode")
@@ -229,6 +230,9 @@ class MacInteraction(BaseInteraction):
         self.bindings = dict(bindings or {})
         self.profile = profile
         self.camera = tuple(camera or ())
+        if camera_step is not None and (not math.isfinite(camera_step) or camera_step <= 0):
+            raise ValueError('camera_step must be a positive number of input units per pulse')
+        self.camera_step = camera_step
         self.movement = tuple(movement or ())
         if any(keys and len(keys) != 4 for keys in (self.camera, self.movement)):
             raise ValueError('Direction keys must be ordered up, right, down, left')
@@ -583,8 +587,11 @@ class MacInteraction(BaseInteraction):
             if self.camera and self.keyboard():
                 up, right, down, left = self.camera
                 key = (right if dx > 0 else left) if abs(dx) > abs(dy) else (down if dy > 0 else up)
-                for _ in range(max(1, min(3, round(math.hypot(dx, dy) / 115)))):
-                    if not self._hold((key,), .16) or not self._wait(.08, keyboard=True):
+                amount = math.hypot(dx, dy) / (self.camera_step or 115)
+                pulses = max(1, min(3, round(amount)))
+                duration = min(.16, max(.02, .16 * amount / pulses)) if self.camera_step else .16
+                for _ in range(pulses):
+                    if not self._hold((key,), duration) or not self._wait(.08, keyboard=True):
                         break
                 return True
             self.foreground_only('relative pointer movement')

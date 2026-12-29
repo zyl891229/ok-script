@@ -1226,12 +1226,21 @@ class OK:
         return True
 
     def wait_task(self, task=None):
+        from ok.util.os_support import IS_MACOS
+        pump_workspace = IS_MACOS and threading.current_thread() is threading.main_thread()
+        if pump_workspace:
+            from Foundation import NSDate, NSRunLoop
+
         try:
             while not self.exit_event.is_set():
                 if task is not None and not task.enabled and self.task_executor.current_task is not task:
                     logger.info(f'task finished without ui: {task.name}')
                     break
-                time.sleep(1)
+                if pump_workspace:
+                    # NSWorkspace delivers activation changes on the main run loop.
+                    NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.1))
+                else:
+                    time.sleep(1)
         except KeyboardInterrupt:
             logger.info("Keyboard interrupt received, exiting script.")
             self.exit_event.set()
