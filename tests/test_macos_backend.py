@@ -158,6 +158,24 @@ class MacTests(unittest.TestCase):
 
 @unittest.skipUnless(IS_MACOS, "requires Quartz")
 class TestQuartz(unittest.TestCase):
+    def test_overlay_requires_a_verified_hit_on_the_game(self):
+        import ApplicationServices as ax
+        from ok.device import macos_native as native
+        target = Window(2, 20, 'demo', 'Demo', 'Demo', 'Main', (0, 0, 800, 600))
+        overlay = dict(kCGWindowNumber=5, kCGWindowOwnerPID=50, kCGWindowLayer=10,
+                       kCGWindowBounds=dict(X=0, Y=0, Width=800, Height=600))
+        game = dict(overlay, kCGWindowNumber=2, kCGWindowOwnerPID=20, kCGWindowLayer=0)
+        with (patch.object(native, '_visible', return_value=[overlay, game]),
+              patch.object(ax, 'AXUIElementCreateSystemWide'),
+              patch.object(ax, 'AXUIElementCopyElementAtPosition', return_value=(0, object())),
+              patch.object(ax, 'AXUIElementGetPid', return_value=(0, 20)) as owner):
+            self.assertTrue(native.uncovered(target, (100, 200)))
+            owner.return_value = (0, 50)
+            self.assertFalse(native.uncovered(target, (100, 200)))
+            owner.return_value = (0, 20)
+            overlay['kCGWindowLayer'] = 0
+            self.assertFalse(native.uncovered(target, (100, 200)))
+
     def test_display_and_system_idle_assertions_are_balanced_when_nested(self):
         from Foundation import NSActivityIdleDisplaySleepDisabled, NSActivityIdleSystemSleepDisabled
         from ok.device import macos_native as native

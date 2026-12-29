@@ -239,13 +239,23 @@ def activate(window):
 def uncovered(window, point):
     """Only use global pointer events on the topmost verified target at this point."""
     px, py = point
+    verified = False
     for info in _visible():
         if not info.get('kCGWindowAlpha', 1):
             continue
         x, y, w, h = _rect(info)
         if x <= px < x+w and y <= py < y+h:
-            return (info['kCGWindowNumber'] == window.id and info['kCGWindowOwnerPID'] == window.pid
-                    and (x, y, w, h) == window.rect)
+            if info['kCGWindowNumber'] == window.id:
+                return info['kCGWindowOwnerPID'] == window.pid and (x, y, w, h) == window.rect
+            if info['kCGWindowLayer'] <= 0:
+                return False
+            if not verified:
+                import ApplicationServices as ax
+                error, element = ax.AXUIElementCopyElementAtPosition(
+                    ax.AXUIElementCreateSystemWide(), px, py, None)
+                if error or not element or ax.AXUIElementGetPid(element, None) != (0, window.pid):
+                    return False
+                verified = True
     return False
 
 
