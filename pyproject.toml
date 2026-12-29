@@ -26,10 +26,14 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Intended Audience :: Developers",
     "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS :: MacOS X",
 ]
 dependencies = [
     # Win32-only packages; the core installs on macOS, Linux and Android without them.
     "pywin32>=306,!=312; sys_platform == 'win32'",
+    "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10; sys_platform == 'darwin'",
     # The standalone extra updates a git checkout without the PyAppify launcher.
     "pyappify[standalone]>=1.0.30",
     "typing-extensions>=4.11.0",
@@ -59,6 +63,7 @@ adb = [
 ]
 ocr = [
     "onnxocr-ppocrv6",
+    "onnxruntime; sys_platform == 'darwin'",
 ]
 dev = [
     "pytest>=8.0",
@@ -94,6 +99,7 @@ adb = [
 ]
 ocr = [
     "onnxocr-ppocrv6",
+    "onnxruntime; sys_platform == 'darwin'",
 ]
 dev = [
     "pytest>=8.0",

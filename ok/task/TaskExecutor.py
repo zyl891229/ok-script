@@ -812,6 +812,14 @@ class TaskExecutor:
         if not is_trigger_task and self.interaction is not None:
             self.interaction.on_run()
 
+    def _run_with_input(self, task):
+        # Pin teardown to the device that started the task, including on cancellation.
+        interaction = self.interaction
+        if getattr(type(interaction), 'input_session', None) is None:
+            return task.run()
+        with interaction.input_session(task):
+            return task.run()
+
     def execute(self):
         logger.info(f"start execute")
         while not self.exit_event.is_set():
@@ -848,7 +856,7 @@ class TaskExecutor:
                         self.trigger_task_index = len(self.trigger_tasks) - 1
                         continue
                 if is_trigger_task:
-                    if task.run():
+                    if self._run_with_input(task):
                         self.trigger_task_index = -1
                         self.reset_scene()
                         continue
@@ -856,7 +864,7 @@ class TaskExecutor:
                     prevent_sleeping(True)
                     try:
                         logger.debug(f'start running onetime_task {task.name}')
-                        result = task.run()
+                        result = self._run_with_input(task)
                         logger.debug(f'end running onetime_task {task.name}')
                     finally:
                         prevent_sleeping(False)
@@ -873,8 +881,8 @@ class TaskExecutor:
                         self.device_manager.stop_hwnd()
                         time.sleep(5)
                         communicate.quit.emit()
-            except TaskDisabledException:
-                logger.info(f"TaskDisabledException, continue {task}")
+            except TaskDisabledException as stopped:
+                logger.info(f"TaskDisabledException, continue {task}: {stopped}")
                 if not is_trigger_task:
                     # A one-time task that raised TaskDisabledException itself
                     # is finished; trigger tasks keep their enabled setting.

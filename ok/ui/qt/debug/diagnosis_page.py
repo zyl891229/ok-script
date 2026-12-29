@@ -8,7 +8,6 @@ import os
 import re
 import threading
 import time
-from ctypes import byref, windll, wintypes
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QCoreApplication, QRectF, QSize, Qt, QTimer, QUrl, Signal
@@ -17,6 +16,10 @@ from PySide6.QtWidgets import (QHBoxLayout, QListWidget, QListWidgetItem, QMenu,
                                QWidget)
 
 from ok import og
+from ok.util.os_support import IS_WINDOWS
+
+if IS_WINDOWS:
+    from ctypes import byref, windll, wintypes
 from ok.ui.qt.kit.buttons import Button
 from ok.ui.qt.kit.cards import Card
 from ok.ui.qt.kit.feedback import show_toast
@@ -277,7 +280,7 @@ class DiagnosisPage(QWidget):
         self._show_selection()
 
         self.hotkey_handler = None
-        if debug and exit_event is not None:
+        if IS_WINDOWS and debug and exit_event is not None:
             from ok import Handler
             # Hotkeys are registered to, and polled on, their own thread so that a
             # busy tool (capture waiting for WGC) cannot block Ctrl+Alt+D.

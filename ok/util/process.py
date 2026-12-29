@@ -16,7 +16,7 @@ import traceback
 import psutil
 
 from ok.util.logger import Logger
-from ok.util.os_support import IS_WINDOWS
+from ok.util.os_support import IS_MACOS, IS_WINDOWS
 
 logger = Logger.get_logger(__name__)
 
@@ -810,6 +810,9 @@ def create_shortcut(exe_path=None, shortcut_name_post=None, description=None, ta
 
 def prevent_sleeping(yes=True):
     # Prevent the system from sleeping
+    if IS_MACOS and not IS_WINDOWS:
+        from ok.device.macos_native import prevent_idle_sleep
+        return prevent_idle_sleep(yes)
     if not IS_WINDOWS:
         return
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000002 if yes else 0x80000000)

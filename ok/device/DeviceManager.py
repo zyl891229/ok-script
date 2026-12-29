@@ -1,3 +1,4 @@
+import ntpath
 import os
 import re
 import threading
@@ -12,7 +13,7 @@ from ok.device.interaction import (PostMessageInteraction, GenshinInteraction, F
                                    PynputInteraction, PyDirectInteraction, BrowserInteraction, ADBInteraction)
 from ok.device.interaction_methods.child_session import ChildSessionInteraction
 from ok.core.events import communicate
-from ok.util.os_support import IS_WINDOWS
+from ok.util.os_support import IS_MACOS, IS_WINDOWS
 
 # The child-session capture method and interaction share this name (app config 'child_session').
 CHILD_SESSION = 'ChildSession'
@@ -32,14 +33,14 @@ def resolve_emulator_window_exe(exe_path, instance_name=None):
     if not exe_path:
         return exe_path
 
-    normalized_path = os.path.normpath(exe_path)
-    if os.path.basename(normalized_path).lower() != 'mumunxmain.exe':
+    normalized_path = ntpath.normpath(exe_path)
+    if ntpath.basename(normalized_path).lower() != 'mumunxmain.exe':
         return exe_path
 
     match = re.search(r'-(\d+(?:\.\d+)+)-\d+$', instance_name or '')
     version = match.group(1) if match else '12.0'
-    install_root = os.path.dirname(os.path.dirname(normalized_path))
-    return os.path.join(
+    install_root = ntpath.dirname(ntpath.dirname(normalized_path))
+    return ntpath.join(
         install_root, 'nx_device', version, 'shell', 'MuMuNxDevice.exe')
 
 
@@ -77,9 +78,14 @@ class DeviceManager:
             'supported_resolution', {})
         self.supported_ratio = parse_ratio(supported_resolution.get('ratio'))
         windows_config = app_config.get('windows')
+        self.macos_config = None
+        if IS_MACOS and not IS_WINDOWS:
+            from ok.device.macos import resolve_target
+            self.macos_config = resolve_target(app_config)
         if windows_config is not None and not IS_WINDOWS:
             # Windows window capture needs Win32; ADB and image targets still work.
-            logger.warning('ignoring the windows capture config: it is only supported on Windows')
+            if not self.macos_config:
+                logger.warning('ignoring the windows capture config: it is only supported on Windows')
             windows_config = None
         self.windows_capture_config = windows_config
         self.adb_capture_config = app_config.get('adb')
@@ -101,7 +107,7 @@ class DeviceManager:
         self.device_dict = {}
         self.exit_event = exit_event
         self.resolution_dict = {}
-        default_capture = 'windows' if windows_config else (
+        default_capture = 'Quartz' if self.macos_config else 'windows' if windows_config else (
             'browser' if app_config.get('browser') else 'adb')
         self.config = Config("devices",
                              {"preferred": "", "pc_full_path": "", 'capture': default_capture, 'selected_exe': '',
@@ -178,6 +184,7 @@ class DeviceManager:
 
     def close(self):
         """Stop capture resources before Qt/Python teardown begins."""
+        self._close_mac()
         hwnd_window = self.hwnd_window
         if hwnd_window is not None:
             hwnd_window.stop()
@@ -289,7 +296,7 @@ class DeviceManager:
             device_type = d.get('device')
             if device_type == 'adb':
                 return 0
-            if device_type == 'windows':
+            if device_type in ('windows', 'macos'):
                 return 1
             if device_type == 'browser':
                 return 2
@@ -304,6 +311,14 @@ class DeviceManager:
         self.device_dict.update(pc_devices)
 
     def update_pc_device(self):
+        if getattr(self, 'macos_config', None):
+            from ok.device.macos import discover
+            devices = discover(self.macos_config)
+            for key in list(self.device_dict):
+                if key.startswith('mac_'):
+                    del self.device_dict[key]
+            self.device_dict.update(devices)
+            return next(iter(devices), None)
         if self.windows_capture_config is not None:
             if not self.windows_capture_config.get('exe') and not self.windows_capture_config.get('hwnd_class') and not self.windows_capture_config.get('title'):
                 from ok.util.window import find_all_visible_windows, get_window_bounds
@@ -685,6 +700,8 @@ class DeviceManager:
         if not device:
             return []
         kind = device.get('device')
+        if kind == 'macos':
+            return ['Quartz']
         if kind == 'windows':
             configured = (self.windows_capture_config or {}).get('capture_method', [])
             methods = configured if isinstance(configured, list) else [configured]
@@ -712,6 +729,8 @@ class DeviceManager:
         if not device:
             return []
         kind = device.get('device')
+        if kind == 'macos':
+            return [method_name(self.macos_config.get('interaction', 'MacInteraction'))]
         if kind == 'windows':
             configured = (self.windows_capture_config or {}).get('interaction', [])
             methods = configured if isinstance(configured, list) else [configured]
@@ -861,14 +880,55 @@ class DeviceManager:
     def get_local_overlay_source(self):
         """Return the local Win32 capture window for overlay attachment, or None."""
         from ok.device.capture_methods.child_session import ChildSessionCaptureMethod
-        if isinstance(self.capture_method, (BrowserCaptureMethod, ChildSessionCaptureMethod)):
+        from ok.device.macos import MacCapture
+        if isinstance(self.capture_method, (BrowserCaptureMethod, ChildSessionCaptureMethod, MacCapture)):
             return None
         hwnd_window = self.hwnd_window
         return None if getattr(hwnd_window, 'is_child_session', False) else hwnd_window
 
+    def _close_mac(self):
+        if not getattr(self, 'macos_config', None):
+            return
+        from ok.device.macos import MacCapture
+        if isinstance(self.capture_method, MacCapture):
+            try:
+                self.interaction.on_destroy()
+            finally:
+                self.capture_method.close()
+                self.hwnd_window = None
+                self.capture_method = self.interaction = None
+
+    def _start_mac(self, device):
+        from ok.device.macos import MacCapture, bind
+        capture = self.capture_method
+        if (isinstance(capture, MacCapture) and capture.window.id == device['window_id']
+                and capture.window.pid == device['pid'] and capture.connected()):
+            return
+        self._close_mac()
+        if self.capture_method is not None:
+            self.capture_method.close()
+        self.capture_method, self.interaction = bind(device, self.macos_config, self.exit_event)
+        self.hwnd_window = self.capture_method.hwnd_window
+
     def do_start(self, notify=True):
         logger.debug(f'do_start')
         preferred = self.get_preferred_device()
+        if getattr(self, 'macos_config', None) and getattr(self.executor, 'paused', True) is False:
+            from ok.device.macos import MacCapture
+            capture = self.capture_method
+            if isinstance(capture, MacCapture):
+                # A passive refresh must not transfer a running task to a different process.
+                # Keep the closed target until paused, even across repeated refreshes.
+                if not capture.closed and (not preferred or preferred.get('window_id') != capture.window.id
+                                           or preferred.get('pid') != capture.window.pid or not capture.connected()):
+                    try:
+                        self.interaction.release_inputs()
+                    finally:
+                        capture.close()
+                if capture.closed:
+                    return
+        if not preferred or preferred['device'] != 'macos':
+            self._close_mac()
         if preferred is None:
             if self.device_dict:
                 self.set_preferred_device()
@@ -879,7 +939,9 @@ class DeviceManager:
         # Give the PC window tracker back first; the ChildSession capture swaps it out again.
         self._leave_child_session()
 
-        if preferred['device'] == 'windows':
+        if preferred['device'] == 'macos':
+            self._start_mac(preferred)
+        elif preferred['device'] == 'windows':
             title = self.windows_capture_config.get('title')
             exe = self.windows_capture_config.get('exe')
             if not exe and not title and preferred.get('real_hwnd'):
@@ -976,7 +1038,7 @@ class DeviceManager:
             self._pc_hwnd_window = None
 
     def update_resolution_for_hwnd(self):
-        if self.hwnd_window is not None and self.hwnd_window.frame_aspect_ratio == 0 and self.adb_capture_config:
+        if self.windows_capture_config and self.hwnd_window is not None and self.hwnd_window.frame_aspect_ratio == 0 and self.adb_capture_config:
             width, height = self.get_resolution()
             logger.debug(f'update resolution for {self.hwnd_window} {width}x{height}')
             self.hwnd_window.update_frame_size(width, height)
@@ -984,6 +1046,8 @@ class DeviceManager:
     @property
     def device(self):
         if preferred := self.get_preferred_device():
+            if preferred['device'] == 'macos':
+                return None
             if self._device is None:
                 logger.debug(f'get device connect {preferred}')
                 self._device = self.adb_connect(preferred.get('address'))
@@ -1033,6 +1097,10 @@ class DeviceManager:
 
     def device_connected(self):
         preferred = self.get_preferred_device()
+        if preferred is None:
+            return False
+        if preferred['device'] == 'macos':
+            return self.capture_method is not None and self.capture_method.connected()
         if preferred['device'] in ('windows', 'browser'):
             return True
         elif self.device is not None:
@@ -1108,7 +1176,25 @@ class DeviceManager:
             self.adb_start_package(installed)
             return True
 
+    def _configure_mac(self, config):
+        if not IS_MACOS or IS_WINDOWS or not ('macos' in config or 'windows' in config):
+            return False
+        from ok.device.macos import resolve_target
+        target = resolve_target(config)
+        if not target:
+            return False
+        self._close_mac()
+        self.macos_config = target
+        imei = self.update_pc_device()
+        if not imei:
+            raise RuntimeError("Cannot find the requested macOS window")
+        self.set_preferred_device(imei)
+        self._sync_start()
+        return True
+
     def update_capture(self, config: dict):
+        if self._configure_mac(config):
+            return
         import time
         logger.info(f'update_capture {config}')
         if 'windows' in config:
@@ -1234,6 +1320,8 @@ class DeviceManager:
                     raise Exception(f"Failed to resize browser to {resolution}: {e}")
 
     def ensure_capture(self, config: dict):
+        if self._configure_mac(config):
+            return
         import time
         logger.info(f'ensure_capture {config}')
         self.clear_devices()

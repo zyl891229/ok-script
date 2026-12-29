@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+from ok.util.os_support import IS_MACOS
 
 import ok.ui.qt.StartController as start_controller_module
 from ok.ui.qt.StartController import StartController
@@ -266,8 +267,34 @@ class TestStartController(unittest.TestCase):
         execute.assert_not_called()
         self.assertFalse(controller._windows_launches)
 
-    @unittest.skipUnless(start_controller_module.IS_WINDOWS, 'Windows sessions')
-    def test_window_loss_checks_game_path_and_session_independently_of_launcher(self):
+    @unittest.skipUnless(start_controller_module.IS_WINDOWS or IS_MACOS, 'native desktop sessions')
+    def test_window_loss_checks_native_target_identity(self):
+        if IS_MACOS:
+            self._check_mac_window_owner()
+        else:
+            self._check_windows_game_path_and_session()
+
+    def _check_mac_window_owner(self):
+        from dataclasses import replace
+        from ok.device.macos import MacCapture, Window
+        controller, fake_og = self.make_launch_context()
+        manager = fake_og.device_manager
+        window = Window(2, 10, 'demo.app', 'Example', 'Example', 'Game', (0, 0, 800, 600))
+        api = Mock()
+        api.windows.return_value = [replace(window, pid=11)]
+        manager.capture_method = MacCapture(window, threading.Event(), api)
+        manager.get_preferred_device.return_value = dict(device='macos', connected=True, nick='Example')
+        manager.device_connected.side_effect = manager.capture_method.connected
+        with patch.object(start_controller_module, 'og', fake_og), patch.object(
+                start_controller_module, 'execute') as execute:
+            self.assertEqual(controller.check_device_error(),
+                             controller.tr("{} is not connected, please select the game window.").format("Example"))
+            api.frame.assert_not_called()
+            execute.assert_not_called()
+            api.windows.return_value = [window]
+            self.assertTrue(manager.device_connected())
+
+    def _check_windows_game_path_and_session(self):
         controller, fake_og = self.make_launch_context()
         device = fake_og.device_manager.get_preferred_device.return_value
         device['full_path'] = r'C:\client.exe'
@@ -355,6 +382,7 @@ class TestStartController(unittest.TestCase):
                 else:
                     execute.assert_called_once_with(r'C:\game.exe', arguments=None, start_method='start')
 
+    @patch.object(start_controller_module, 'IS_WINDOWS', True)
     def test_gpu_driver_warning_identifies_each_enabled_vendor_feature(self):
         controller = self.make_controller()
         emit = Mock()
@@ -413,6 +441,7 @@ class TestStartController(unittest.TestCase):
             if thread is not None:
                 thread.join(timeout=2)
 
+    @patch.object(start_controller_module, 'IS_WINDOWS', True)
     def test_auto_hdr_error_is_translated_and_does_not_block_startup(self):
         controller = self.make_controller()
         controller.config = {'windows': {'check_auto_hdr': True}}
@@ -438,9 +467,9 @@ class TestStartController(unittest.TestCase):
         executor.start.assert_called_once()
         controller.start_device.assert_called_once_with(initial_refresh_done=True)
 
+    @patch.object(start_controller_module, 'IS_WINDOWS', True)
     def test_auto_hdr_alert_depends_on_active_capture_even_after_fallback(self):
-        from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
-        from ok.device.capture_methods.windows_graphics_hdr import WindowsGraphicsCaptureHDRMethod
+        from ok.device.capture import WindowsGraphicsCaptureMethod, WindowsGraphicsCaptureHDRMethod
 
         for capture_type in (WindowsGraphicsCaptureHDRMethod, WindowsGraphicsCaptureMethod):
             with self.subTest(capture_type=capture_type.__name__):
@@ -476,6 +505,7 @@ class TestStartController(unittest.TestCase):
                 detector.assert_not_called()
                 alert.assert_not_called()
 
+    @patch.object(start_controller_module, 'IS_WINDOWS', True)
     def test_auto_hdr_disabled_unknown_and_failed_checks_do_not_alert(self):
         for state in (False, None, OSError('Registry unavailable')):
             with self.subTest(state=state):

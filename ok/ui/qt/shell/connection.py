@@ -40,7 +40,9 @@ def split_label(label: str):
 
 
 def device_label(device: dict) -> str:
-    if device['device'] == "windows":
+    if device['device'] == "macos":
+        kind = "macOS"
+    elif device['device'] == "windows":
         kind = _t("StartTab", "PC")
     elif device.get('emulator'):
         kind = _t("StartTab", "Emulator")
@@ -65,6 +67,9 @@ def device_details(device: dict) -> str:
 def capture_options(device_manager, device: dict):
     """``(options, current_index, method_names)`` for the device's capture methods."""
 
+    if device['device'] == "macos":
+        name, = device_manager.available_capture_methods(device)
+        return [(name, "", None)], 0, [name]
     if device['device'] == "windows":
         methods = device_manager.windows_capture_config.get('capture_method', [])
         if not methods:
@@ -91,6 +96,9 @@ def capture_options(device_manager, device: dict):
 def interaction_options(device_manager, device: dict):
     """``(options, current_index, method_names)`` for the device's interaction methods."""
 
+    if device['device'] == "macos":
+        name, = device_manager.available_interaction_methods(device)
+        return [(name, "", None)], 0, [None]
     if device['device'] == "windows":
         methods = device_manager.windows_capture_config.get('interaction', [])
         if isinstance(methods, str):

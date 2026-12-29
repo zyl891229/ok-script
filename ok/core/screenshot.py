@@ -10,6 +10,7 @@ from PIL import Image, ImageFont, ImageDraw
 from ok import Box, og
 from ok import Logger
 from ok.core.events import communicate
+from ok.util.os_support import IS_MACOS
 from ok.util.blur import apply_blur_areas, get_blur_algorithm
 from ok.util.file import find_first_existing_file, clear_folder, sanitize_filename, \
     get_relative_path
@@ -46,10 +47,15 @@ class Screenshot:
             self.exit_event.bind_queue(self.task_queue)
             self.thread = threading.Thread(target=self._worker, name="screenshot")
             self.thread.start()
-            fonts_dir = os.path.join(os.environ['WINDIR'], 'Fonts')
-            font = find_first_existing_file(
-                ['msyh.ttc', 'msyh.ttf', 'simsun.ttf', 'simsun.ttc', 'arial.ttf', 'arial.ttc'], fonts_dir)
-            if os.path.exists(font):
+            font = None
+            if IS_MACOS:
+                font = find_first_existing_file(
+                    ['PingFang.ttc', 'Hiragino Sans GB.ttc', 'Helvetica.ttc'], '/System/Library/Fonts')
+            elif os.environ.get('WINDIR'):
+                font = find_first_existing_file(
+                    ['msyh.ttc', 'msyh.ttf', 'simsun.ttf', 'simsun.ttc', 'arial.ttf', 'arial.ttc'],
+                    os.path.join(os.environ['WINDIR'], 'Fonts'))
+            if font:
                 logger.debug(f"load font {font}")
                 self.pil_font = ImageFont.truetype(font, 30)
             else:

@@ -7,7 +7,6 @@ task pages; this bar never starts a specific task.
 """
 
 import time
-from ctypes import byref, windll, wintypes
 from dataclasses import dataclass
 
 from PySide6.QtCore import QCoreApplication, QSize, Qt, QTimer, Signal
@@ -22,6 +21,10 @@ from ok.ui.qt.kit.labels import Label
 from ok.ui.qt.kit.theme import set_style_property, theme
 from ok.ui.qt.shell.connection import ConnectionPopover
 from ok.util.logger import Logger
+from ok.util.os_support import IS_WINDOWS
+
+if IS_WINDOWS:
+    from ctypes import byref, windll, wintypes
 
 logger = Logger.get_logger(__name__)
 
@@ -158,12 +161,13 @@ class ConnectionPill(QPushButton):
         resolution = device.get('resolution') if connected else _t("StartTab", "Disconnected")
         self.resolution_label.setText(str(resolution or ''))
         self.resolution_label.setVisible(bool(resolution))
-        capture = device_manager.get_preferred_capture() if device.get('device') == 'windows' else None
+        desktop = device.get('device') in ('macos', 'windows')
+        capture = device_manager.get_preferred_capture() if desktop else None
         interaction = (
             (device_manager.get_preferred_interaction()
              if hasattr(device_manager, 'get_preferred_interaction')
              else device_manager.config.get('interaction'))
-            if device.get('device') == 'windows'
+            if desktop
             else None
         )
         self.capture_chip.setText(str(capture or ''))
@@ -229,13 +233,17 @@ class RunBar(QFrame):
 
         self.basic_options = og.executor.basic_options
         self.current_hotkey = "UNINIT"
-        self.handler = Handler(exit_event, "RunBarHotkey")
-        self.handler.post(self._check_hotkey, 0.1)
+        self.handler = None
+        if IS_WINDOWS:
+            self.handler = Handler(exit_event, "RunBarHotkey")
+            self.handler.post(self._check_hotkey, 0.1)
         self.refresh()
 
     # --- state ----------------------------------------------------------------
 
     def hotkey(self) -> str:
+        if not IS_WINDOWS:
+            return ""
         hotkey = self.basic_options.get('Start/Stop')
         return hotkey if hotkey and hotkey != 'None' else ""
 
@@ -337,8 +345,9 @@ class RunBar(QFrame):
     def dispose(self) -> None:
         """Release the hotkey and stop polling so a replacement run bar can bind it."""
         self.timer.stop()
-        self.handler.post(self._release_hotkey)
-        self.handler.join(1)
+        if self.handler:
+            self.handler.post(self._release_hotkey)
+            self.handler.join(1)
 
     def _release_hotkey(self) -> None:
         # The hotkey belongs to the thread that registered it, so release it there.

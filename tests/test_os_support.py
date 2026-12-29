@@ -87,9 +87,21 @@ class TestUnsupportedStandIns(unittest.TestCase):
             os_support.require_os('anything', other)
 
 
-@unittest.skipUnless(sys.platform == 'win32', 'compares with pywin32')
+@unittest.skipUnless(os_support.IS_WINDOWS or os_support.IS_MACOS, 'native key codes')
 class TestVirtualKeyCodes(unittest.TestCase):
-    def test_codes_match_win32con(self):
+    def test_codes_match_platform(self):
+        if os_support.IS_MACOS:
+            from pynput.keyboard import Key
+            from ok.device.macos_native import KEYCODES
+            aliases = {'shift_r': 'rshift', 'ctrl_r': 'rctrl', 'alt_r': 'ralt',
+                       'page_up': 'pageup', 'page_down': 'pagedown', 'caps_lock': 'capslock'}
+            for key in Key:
+                if key.name.startswith('media_'):
+                    continue
+                with self.subTest(key=key.name):
+                    self.assertEqual(key.value.vk, KEYCODES[aliases.get(key.name, key.name)])
+            return
+
         import win32con
         from ok.device.interaction_methods import vk_codes
         names = [name for name in dir(vk_codes) if name.startswith('VK_')]

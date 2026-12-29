@@ -501,7 +501,7 @@ class StartController:
             device = device_manager.get_preferred_device()
             if not device or device.get('device') != 'windows':
                 return
-            from ok.device.capture_methods.windows_graphics_hdr import WindowsGraphicsCaptureHDRMethod
+            from ok.device.capture import WindowsGraphicsCaptureHDRMethod
 
             if isinstance(getattr(device_manager, 'capture_method', None), WindowsGraphicsCaptureHDRMethod):
                 return
@@ -674,6 +674,8 @@ class StartController:
             if og.device_manager.capture_method is None:
                 return self.tr("Selected capture method is not supported by the game or your system!")
             if not og.device_manager.device_connected():
+                if device.get('device') == 'macos':
+                    return error_msg
                 logger.warning(f'Emulator is not connected {og.device_manager.device}')
                 return self.tr("Emulator is not connected, start the emulator first!")
             if isinstance(og.device_manager.capture_method,
