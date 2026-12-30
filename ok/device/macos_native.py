@@ -1,5 +1,9 @@
 """Darwin-only Quartz and AppKit primitives. No activation or permission prompts."""
+import logging
+import subprocess
+import tempfile
 import threading
+from concurrent.futures import Future
 
 import numpy as np
 import Quartz as Q
@@ -8,6 +12,7 @@ from ApplicationServices import AXIsProcessTrusted
 from Foundation import NSActivityIdleDisplaySleepDisabled, NSActivityIdleSystemSleepDisabled, NSProcessInfo
 
 from ok.device.macos import MacFocusPending, Window
+from ok.device.playcover import InputBlocked
 
 
 _power = threading.local()
@@ -148,7 +153,16 @@ def physical_key_listener(window, keys, callback):
     A callback returning True consumes the event. Always pass injected events
     through, and balance a pending release on focus loss without suppressing it.
     """
+    from pynput._util.darwin import ListenerMixin
     from pynput.keyboard import Listener
+
+    # Physical hotkeys need only the Quartz tap. Translating keyboard layouts
+    # invokes main-queue-only TIS APIs from pynput's listener thread.
+    class PhysicalListener(Listener):
+        _run = ListenerMixin._run
+
+        def _handle_message(self, *args):
+            pass  # Raw events go directly to intercept.
     names = {KEYCODES[name]: name for name in keys}
     held = set()
 
@@ -174,16 +188,18 @@ def physical_key_listener(window, keys, callback):
             return None
         return event
 
-    return Listener(darwin_intercept=intercept)
+    return PhysicalListener(darwin_intercept=intercept)
 
 
 def screen_access():
     return Q.CGPreflightScreenCaptureAccess()
 
 
-def _visible():
+def _visible(*, strict=False):
     session = Q.CGSessionCopyCurrentDictionary()
     if not session or session.get("CGSSessionScreenIsLocked"):
+        if strict:
+            raise InputBlocked("screen locked" if session else "desktop session unavailable")
         return ()
     return Q.CGWindowListCopyWindowInfo(
         Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements,
@@ -195,8 +211,8 @@ def _rect(info):
     return tuple(float(b[k]) for k in ('X', 'Y', 'Width', 'Height'))
 
 
-def windows():
-    for info in _visible():
+def windows(*, strict=False):
+    for info in _visible(strict=strict):
         if info['kCGWindowLayer'] != 0 or not info.get('kCGWindowAlpha', 1):
             continue
         rect = _rect(info)
@@ -217,10 +233,11 @@ def titled_content_height(width, height):
     return float(rect.size.height)
 
 
-def foreground(window, *, report_transition=False):
+def foreground(window, *, report_transition=False, snapshot=None):
     app = NSWorkspace.sharedWorkspace().frontmostApplication()
     # PID-scoped keyboard events reach the application's front window.
-    first = next((w for w in windows() if w.pid == window.pid), None)
+    records = windows() if snapshot is None else snapshot
+    first = next((w for w in records if w.pid == window.pid), None)
     if first is None or first.id != window.id or first.bundle_id != window.bundle_id or first.rect != window.rect:
         return None
     if not app:
@@ -261,7 +278,51 @@ def uncovered(window, point):
     return False
 
 
+_capture_lock = threading.Lock()
+_capture_timeout = .6
+
+
+def _fallback_frame(window_id):
+    import cv2
+    # screencapture needs a seekable file. Keep the image in a private temporary directory.
+    with tempfile.TemporaryDirectory() as folder:
+        path = f'{folder}/window.tiff'
+        try:
+            subprocess.run(['/usr/sbin/screencapture', '-xo', '-t', 'tiff', f'-l{window_id}', path],
+                           check=True, timeout=1.5, stderr=subprocess.DEVNULL)
+        except subprocess.SubprocessError:
+            return None
+        return cv2.imread(path, cv2.IMREAD_COLOR)
+
+
 def frame(window_id):
+    # ScreenCaptureKit can block for a minute. Keep at most one outstanding
+    # Quartz call, and never hand a late frame to a subsequent request.
+    if not _capture_lock.acquire(blocking=False):
+        return _fallback_frame(window_id)
+    result = Future()
+
+    def capture():
+        try:
+            result.set_result(_quartz_frame(window_id))
+        except Exception as error:
+            result.set_exception(error)
+        finally:
+            _capture_lock.release()
+
+    try:
+        threading.Thread(target=capture, name='QuartzCapture', daemon=True).start()
+    except Exception:
+        _capture_lock.release()
+        raise
+    try:
+        return result.result(timeout=_capture_timeout)
+    except TimeoutError:
+        logging.getLogger(__name__).warning('Quartz stalled, using screencapture for window %s', window_id)
+        return _fallback_frame(window_id)
+
+
+def _quartz_frame(window_id):
     image = Q.CGWindowListCreateImage(Q.CGRectNull, Q.kCGWindowListOptionIncludingWindow,
                                       window_id, Q.kCGWindowImageBoundsIgnoreFraming)
     if image is None:

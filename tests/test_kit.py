@@ -345,8 +345,11 @@ class TestWidgets(KitTestCase):
         self.assertEqual(-1, table._hovered_row)
 
     def test_kit_class_names_are_visible_to_stylesheets(self):
-        self.assertEqual("Button", Button("x").metaObject().className())
-        self.assertEqual("SettingRow", SettingRow("x").metaObject().className())
+        # A PySide meta-object borrows the widget's C++ storage.
+        button = Button("x")
+        row = SettingRow("x")
+        self.assertEqual("Button", button.metaObject().className())
+        self.assertEqual("SettingRow", row.metaObject().className())
 
     def test_button_text_icon_and_hint(self):
         button = Button("Start", "power", "tonal", hint="F11")

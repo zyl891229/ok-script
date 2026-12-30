@@ -44,6 +44,7 @@ from ok.ui.qt.util.Alert import alert_error
 from ok.ui.qt.util.pyappify_startup import display_version, get_startup_version_change, is_pyappify_disabled
 from ok.util.GlobalConfig import basic_options, is_portable_install, KILL_LAUNCHER_AFTER_START, NOTIFICATION_OPTION_NAME
 from ok.util.clazz import init_class_by_name
+from ok.util.os_support import IS_MACOS, IS_WINDOWS
 from ok.util.process import restart_as_admin
 from ok.util.shortcut import create_app_shortcut
 
@@ -196,20 +197,7 @@ class MainWindow(KitWindow):
         self.update_imported_tabs()
         communicate.task_list_updated.connect(self.update_imported_tabs)
 
-        # Resolve this launch from local metadata; Windows migration runs in
-        # ScheduleTaskTab's worker so COM cannot block window construction.
-        try:
-            from ok.ui.qt.tasks.schedule_index_sync import resolve_current_schedule_task
-            resolve_current_schedule_task()
-        except Exception:
-            logger.exception("schedule task index sync failed in __init__")
-
-        # 添加计划任务Tab（不要求任务 visible，未显示在 GUI 的任务也可计划调度）
-        any_support_schedule = any(task.support_schedule_task for task in self.executor.onetime_tasks)
-        if any_support_schedule:
-            from ok.ui.qt.tasks.ScheduleTaskTab import ScheduleTaskTab
-            self.schedule_tab = ScheduleTaskTab(config=self.config)
-            self.add_page(self.schedule_tab, "calendar", self.tr('Schedule'), SECTION_RUN)
+        self._add_schedule_tab()
 
         from ok.ui.qt.shell.log_page import LogPage
         self.log_page = LogPage()
@@ -268,13 +256,9 @@ class MainWindow(KitWindow):
         self.exclusive_toast = None
         communicate.executor_exclusive.connect(self.executor_exclusive_changed)
         communicate.tab.connect(self.navigate_tab)
-        menu = QMenu()
-        exit_action = menu.addAction(self.tr("Exit"))
-        exit_action.triggered.connect(self.tray_quit)
-
         self.tray = QSystemTrayIcon(icon, parent=self)
 
-        self.tray.setContextMenu(menu)
+        self.tray.setContextMenu(self._create_tray_menu(title))
         self.tray.activated.connect(self.on_tray_icon_activated)
         self.tray.show()
         self.tray.setToolTip(title)
@@ -390,6 +374,8 @@ class MainWindow(KitWindow):
     @staticmethod
     def _get_dwm_accent_color():
         """Return the DWM accent color as a compatibility fallback."""
+        if os.name != 'nt':
+            return None
         try:
             import ctypes
             from ctypes import wintypes
@@ -413,6 +399,8 @@ class MainWindow(KitWindow):
         return self._get_dwm_accent_color()
 
     def _system_accent(self, color_type_name='Accent'):
+        if os.name != 'nt':
+            return QApplication.palette().accent().color() if QApplication.instance() else None
         try:
             from ok.rotypes.Windows.UI.ViewManagement import UIColorType, get_color_value
             value = get_color_value(getattr(UIColorType, color_type_name))
@@ -445,6 +433,8 @@ class MainWindow(KitWindow):
         QTimer.singleShot(250, self._apply_system_theme_change)
 
     def nativeEvent(self, event_type, message):
+        if os.name != 'nt':
+            return super().nativeEvent(event_type, message)
         try:
             import ctypes
             from ctypes import wintypes
@@ -474,6 +464,22 @@ class MainWindow(KitWindow):
             self._imported_tab_controller = ImportedTabs(self)
         self._imported_tab_controller.refresh()
 
+    def _add_schedule_tab(self):
+        # Both the schedule cache and the COM/schtasks backend are Windows-only.
+        if not IS_WINDOWS:
+            return
+        try:
+            from ok.ui.qt.tasks.schedule_index_sync import resolve_current_schedule_task
+            resolve_current_schedule_task()
+        except Exception:
+            logger.exception("schedule task index sync failed in __init__")
+
+        # Hidden tasks can still be scheduled.
+        if any(task.support_schedule_task for task in self.executor.onetime_tasks):
+            from ok.ui.qt.tasks.ScheduleTaskTab import ScheduleTaskTab
+            self.schedule_tab = ScheduleTaskTab(config=self.config)
+            self.add_page(self.schedule_tab, "calendar", self.tr('Schedule'), SECTION_RUN)
+
     def _add_plugin_tab(self):
         if self.config.get('plugin', False):
             from ok.ui.qt.plugins.PluginTab import PluginTab
@@ -493,6 +499,15 @@ class MainWindow(KitWindow):
             thread = threading.Thread(target=restart_as_admin, daemon=True)
             thread.start()
             self.app.quit()
+
+    def _create_tray_menu(self, title):
+        # Qt does not deliver tray double-clicks on macOS when a menu is attached.
+        menu = QMenu(self)
+        if IS_MACOS:
+            menu.addAction(title).triggered.connect(self.bring_to_front)
+            menu.addSeparator()
+        menu.addAction(self.tr("Exit")).triggered.connect(self.tray_quit)
+        return menu
 
     def on_tray_icon_activated(self, reason):
         """Handles clicks on the system tray icon."""

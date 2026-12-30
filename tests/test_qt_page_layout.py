@@ -1,6 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -44,6 +45,16 @@ class TestQtPageLayout(unittest.TestCase):
             tab.deleteLater()
         finally:
             og.task_manager = old_task_manager
+
+    def test_non_windows_script_tab_keeps_run_without_loading_win32_recorder(self):
+        manager = SimpleNamespace(task_folder="", task_map={}, task_errors={})
+        with patch.object(og, "task_manager", manager, create=True), \
+                patch("ok.ui.qt.tasks.EditTaskTab.IS_WINDOWS", False):
+            tab = EditTaskTab()
+            self.addCleanup(tab.deleteLater)
+            self.assertTrue(tab.record_button.isHidden())
+            self.assertFalse(tab.run_button.isHidden())
+            tab.toggle_record()
 
 
 if __name__ == "__main__":

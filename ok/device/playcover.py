@@ -82,17 +82,50 @@ def mapping_session(profile, bundle, reload, *, folder=None):
     except (OSError, plistlib.InvalidFileException, KeyError, ValueError, TypeError, AttributeError) as exc:
         raise InputBlocked('Cannot validate the active PlayCover profile') from exc
 
+    with _profile_scope(path, original, original if installed else template, reload, 'backup') as verify:
+        yield verify
+
+
+@contextmanager
+def mapped_button(verify, profile, key, x, y, reload, *, stick_size=None):
+    """Temporarily move a named button or the sole keyboard joystick (key=None)."""
+    if not (0 <= x < 1 and 0 <= y < 1):
+        raise ValueError('PlayCover coordinates outside content')
+    path, original = verify()
+    data = plistlib.loads(original)
+    if data != plistlib.loads(Path(profile).read_bytes()):
+        raise InputBlocked('PlayCover base profile changed')
+    if key is None:
+        matches = [b for b in data['joystickModel'] if b['keyName'] == 'Keyboard']
+    else:
+        matches = [b for b in data['buttonModels'] if b['keyName'].lower() == key.lower()]
+    if len(matches) != 1:
+        raise InputBlocked('Expected one coordinate binding in PlayCover')
+    matches[0]['transform'].update(xCoord=float(x), yCoord=float(y))
+    if stick_size is not None:
+        if key is not None or not 0 < stick_size <= 100:
+            raise ValueError('Invalid scroll stick size')
+        matches[0]['transform']['size'] = float(stick_size)
+    with _profile_scope(path, original, plistlib.dumps(data), reload, 'button-backup') as check:
+        yield check
+
+
+@contextmanager
+def _profile_scope(path, original, template, reload, suffix):
+    folder = path.parent
+
     def verify():
         try:
-            if _selected(folder) != path or not _unchanged(path, original if installed else template):
+            if _selected(folder) != path or not _unchanged(path, template):
                 raise InputBlocked('PlayCover bindings changed during the task')
+            return path, template
         except (OSError, plistlib.InvalidFileException, KeyError, ValueError, TypeError, AttributeError) as exc:
             raise InputBlocked('Cannot verify the active PlayCover profile') from exc
 
-    backup = folder / ('.' + path.name + '.ok-script-backup')
+    backup = folder / ('.' + path.name + '.ok-script-' + suffix)
     if backup.exists():
         raise InputBlocked(f'Outstanding PlayCover backup at {backup}')
-    if installed:
+    if original == template:
         verify()
         reload()
         verify()

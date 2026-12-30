@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QColor, QIcon
 from qt_helpers import mouse_click, wait
-from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ok.core.icons import Icon
 from ok.ui.qt.kit import ContentLayer, KitWindow, NavigationView, OptionGroup, Popover, theme
@@ -20,6 +20,7 @@ from ok.ui.qt.shell.connection import capture_options, device_details, device_la
     split_label
 from ok.ui.qt.shell.nav_icons import FALLBACK, nav_icon
 from ok.ui.qt.shell.run_bar import compute_run_state, format_elapsed
+from ok.util.os_support import IS_WINDOWS
 
 
 def make_executor(**overrides):
@@ -468,13 +469,38 @@ class TestOptionGroup(ShellWidgetTestCase):
 
 
 class TestKitWindow(ShellWidgetTestCase):
+    def test_mac_tray_menu_offers_window_restore_and_exit(self):
+        from ok.ui.qt.MainWindow import MainWindow
+
+        window = self.show(KitWindow())
+        window.bring_to_front = window.showNormal
+        window.tray_quit = Mock()
+        with patch("ok.ui.qt.MainWindow.IS_MACOS", True):
+            menu = MainWindow._create_tray_menu(window, "OK")
+        self.assertIs(menu.parent(), window)
+        restore, separator, quit_action = menu.actions()
+        self.assertTrue(separator.isSeparator())
+        window.hide()
+        restore.trigger()
+        self.assertTrue(window.isVisible())
+        quit_action.trigger()
+        window.tray_quit.assert_called_once()
+
     def test_title_bar_drag_area_excludes_buttons(self):
         window = self.show(KitWindow())
         window.setWindowTitle("App")
         bar = window.title_bar
         self.assertEqual("App", bar.title_label.text())
         self.assertTrue(bar.is_drag_area(QPoint(300, 10)))
-        self.assertFalse(bar.is_drag_area(bar.close_button.geometry().center()))
+        self.assertEqual(bar.close_button.isVisible(), IS_WINDOWS)
+        if IS_WINDOWS:
+            button = bar.close_button
+        else:
+            # The native frame owns the close button. Test an actual control in the bar.
+            button = QPushButton("Action")
+            bar.content.addWidget(button)
+            QApplication.processEvents()
+        self.assertFalse(bar.is_drag_area(button.geometry().center()))
 
     def test_page_content_does_not_set_the_window_height(self):
         window = KitWindow()

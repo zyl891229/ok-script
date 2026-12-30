@@ -12,6 +12,12 @@ from ok.ui.qt.kit import theme as kit_theme
 
 
 class TestMainWindowSystemTheme(unittest.TestCase):
+    def test_non_windows_accent_uses_qt_without_winrt(self):
+        with patch('ok.ui.qt.MainWindow.os.name', 'posix'), patch('ok.ui.qt.MainWindow.QApplication') as app:
+            accent = app.palette.return_value.accent.return_value.color.return_value
+            self.assertIs(MainWindow._system_accent(Mock()), accent)
+            self.assertIsNone(MainWindow._get_dwm_accent_color())
+
     def setUp(self):
         original_mode, original_accent = kit_theme.mode, kit_theme._accent
         original_backdrop = kit_theme.backdrop()

@@ -31,7 +31,7 @@ class ProfileTests(unittest.TestCase):
                     mouseAreaModel=[], draggableButtonModels=[])
         self.original = plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
         self.target.write_bytes(self.original)
-        self.profile.write_bytes(plistlib.dumps(dict(data, buttonModels=[{'keyName': 'F2'}])))
+        self.profile.write_bytes(plistlib.dumps(dict(data, buttonModels=[{'keyName': 'F2', 'transform': {}}])))
         self.reload = Mock()
 
     def session(self, bundle='demo'):
@@ -43,6 +43,41 @@ class ProfileTests(unittest.TestCase):
             raise StopSignal()
         self.assertEqual(self.target.read_bytes(), self.original)
         self.assertEqual(self.reload.call_count, 2)
+
+    def test_scoped_button_restores_both_layers_on_stop(self):
+        from ok.device.playcover import mapped_button
+        with self.session() as verify:
+            with self.assertRaises(StopSignal), mapped_button(verify, self.profile, 'f2', .2, .7, self.reload) as check:
+                check()
+                button = plistlib.loads(self.target.read_bytes())['buttonModels'][0]
+                self.assertEqual(button['transform']['xCoord'], .2)
+                self.assertEqual(button['transform']['yCoord'], .7)
+                raise StopSignal()
+            verify()
+            self.assertEqual(self.target.read_bytes(), self.profile.read_bytes())
+        self.assertEqual(self.target.read_bytes(), self.original)
+
+    def test_scoped_scroll_preserves_stick_size_and_restores_both_layers(self):
+        from ok.device.playcover import mapped_button
+        data = plistlib.loads(self.profile.read_bytes())
+        data['joystickModel'] = [{'keyName': 'Keyboard', 'transform': {'size': 25}}]
+        self.profile.write_bytes(plistlib.dumps(data))
+        with self.session() as verify:
+            with mapped_button(verify, self.profile, None, .4, .6, self.reload) as check:
+                _, current = check()
+                self.assertEqual(plistlib.loads(current)['joystickModel'][0]['transform'],
+                                 {'size': 25, 'xCoord': .4, 'yCoord': .6})
+            verify()
+        self.assertEqual(self.target.read_bytes(), self.original)
+
+    def test_scoped_button_preserves_external_change(self):
+        from ok.device.playcover import mapped_button
+        with self.session() as verify:
+            with mapped_button(verify, self.profile, 'f2', .3, .4, self.reload) as check:
+                self.target.write_bytes(b'external')
+                with self.assertRaises(InputBlocked):
+                    check()
+        self.assertEqual(self.target.read_bytes(), b'external')
 
     def test_target_loss_during_reload_restores_original(self):
         self.reload.side_effect = InputBlocked('lost')
@@ -117,6 +152,123 @@ class RoutingTests(unittest.TestCase):
 
     def events(self):
         return [c.args for c in self.api.key.call_args_list]
+
+    def test_scroll_reverses_one_touch_and_releases_on_stop(self):
+        with patch.object(self.device, '_wait', return_value=True):
+            self.device._scroll_touch(-1)
+        self.assertEqual(self.events(), [(42, 'down', True), (42, 'up', True),
+                                         (42, 'down', False), (42, 'up', False)])
+        with patch.object(self.device, '_wait', side_effect=[True, StopSignal()]):
+            with self.assertRaises(StopSignal):
+                self.device._scroll_touch(1)
+        self.assertFalse(self.device.has_held_inputs)
+
+    def test_background_scroll_uses_application_scale_and_never_moves_cursor(self):
+        self.device.profile = 'test.playmap'
+        self.device._verify = Mock()
+        self.device.scroll_stick = (8, 60)
+        with (patch('ok.device.macos.mapped_button') as binding,
+              patch.object(self.device, '_wait', return_value=True),
+              self.device.mapped_pointer('f2', ('m',))):
+            self.device.scroll(400, 150, -12)
+            self.assertEqual(binding.call_args.args[2:5], (None, .5, .25))
+            self.assertEqual(binding.call_args.kwargs['stick_size'], 45)
+            self.assertEqual(len(self.events()), 8)
+        self.api.mouse.assert_not_called()
+        self.api.scroll.assert_not_called()
+
+    def test_missing_sample_requires_fresh_same_identity(self):
+        self.api.windows.reset_mock()
+        self.api.windows.side_effect = [[], [self.capture.window]]
+        with self.assertLogs('ok.device.macos', level='WARNING') as logs:
+            self.assertFalse(self.device._guard())
+        self.assertEqual(self.api.windows.call_count, 2)
+        self.assertIn("window=9", " ".join(logs.output))
+        self.assertIn("pid=42", " ".join(logs.output))
+        self.api.key.assert_not_called()
+
+    def test_scoped_coordinates_background_only(self):
+        self.device.profile = 'test.playmap'
+        self.device._verify = Mock()
+        with patch('ok.device.macos.mapped_button') as button:
+            with self.device.mapped_pointer('f2', ('m',)):
+                self.device.click(400, 150, down_time=0)
+                self.assertEqual(button.call_args.args[2:5], ('f2', .5, .25))
+                self.assertEqual(self.events(), [(42, 'f2', True), (42, 'f2', False)])
+                with self.assertRaises(ValueError):
+                    self.device.click(801, 100)
+                self.assertEqual(button.call_count, 1)
+            self.assertFalse(self.device.mapped_pointer_enabled)
+        self.api.mouse.assert_not_called()
+
+    def test_recheck_does_not_approve_a_new_owner_or_send_to_a_stale_point(self):
+        from dataclasses import replace
+        target = self.capture.window
+        self.api.windows.side_effect = [[], [replace(target, pid=43)]]
+        with self.assertRaisesRegex(InputBlocked, 'PID changed'):
+            self.device.send_key_down('x')
+        self.api.windows.reset_mock()
+        self.api.windows.side_effect = [[], [target]]
+        with self.assertRaisesRegex(InputBlocked, 'missing'):
+            self.device._guard((120, 160))
+        self.assertEqual(self.api.windows.call_count, 1)
+        self.api.key.assert_not_called()
+        self.api.mouse.assert_not_called()
+
+    def test_repeated_absence_stops_after_one_recheck(self):
+        self.api.windows.reset_mock()
+        self.api.windows.side_effect = [[], [], [self.capture.window]]
+        with self.assertRaisesRegex(InputBlocked, 'missing'):
+            self.device.send_key_down('x')
+        self.assertEqual(self.api.windows.call_count, 2)
+        self.api.key.assert_not_called()
+
+    def test_stop_during_missing_sample_is_not_retried(self):
+        self.api.windows.reset_mock()
+        self.api.windows.side_effect = [[], [self.capture.window]]
+        with patch.object(self.capture.exit_event, 'wait', return_value=True), self.assertRaises(InputBlocked):
+            self.device.send_key_down('x')
+        self.assertEqual(self.api.windows.call_count, 1)
+        self.api.key.assert_not_called()
+
+    def test_changed_identity_does_not_wait_for_replacement(self):
+        from dataclasses import replace
+        w = self.capture.window
+        for windows, reason in (
+            ([replace(w, pid=33)], 'PID changed'),
+            ([replace(w, bundle_id='other')], 'bundle changed'),
+            ([replace(w, rect=(10, 0, 800, 600))], 'bounds changed'),
+            ([replace(w, id=10), w], 'front window changed'),
+            ([replace(w, id=10)], 'front window changed'),
+        ):
+            with self.subTest(reason=reason):
+                self.api.windows.side_effect = [windows, [w]]
+                with self.assertRaisesRegex(InputBlocked, reason):
+                    self.device.send_key_down('x')
+        self.api.key.assert_not_called()
+
+    def test_missing_sample_while_held_releases_without_retry(self):
+        self.device.send_key_down('x')
+        self.api.windows.side_effect = [[], [self.capture.window]]
+        with self.assertRaisesRegex(InputBlocked, 'missing'):
+            self.device.keyboard()
+        self.device.release_inputs()
+        self.assertEqual(self.events(), [(42, 'f3', True), (42, 'f3', False)])
+
+    def test_each_turn_wait_tick_checks_one_snapshot(self):
+        self.api.windows.reset_mock()
+        self.assertTrue(self.device._wait(.005, keyboard=True))
+        self.api.windows.assert_called_once()
+
+    def test_window_loss_during_turn_still_releases_without_replay(self):
+        def lose_target(*args, **kwargs):
+            self.api.windows.return_value = []
+
+        self.api.key.side_effect = lose_target
+        with self.assertRaisesRegex(InputBlocked, 'missing'):
+            self.device.move_relative(100, 0)
+        self.assertEqual(self.events(), [(42, 'right', True), (42, 'right', False)])
+        self.assertFalse(self.device.has_held_inputs)
 
     def test_keyboard_and_mouse_follow_focus(self):
         self.device.click(down_time=0)
@@ -258,6 +410,19 @@ class RoutingTests(unittest.TestCase):
         with self.assertRaises(InputBlocked):
             self.device._reload_profile(restoring=True)
         self.assertEqual(len(self.events()), 2)
+
+    def test_shutdown_only_reloads_restored_map_for_same_visible_owner(self):
+        from dataclasses import replace
+        self.capture.exit_event.set()
+        with self.assertRaises(InputBlocked):
+            self.device.send_key_down("x")
+        with patch("ok.device.macos.time.sleep"):
+            self.device._reload_profile(restoring=True)
+            self.api.windows.return_value = [replace(self.capture.window, pid=43)]
+            with self.assertRaises(InputBlocked):
+                self.device._reload_profile(restoring=True)
+        self.assertEqual(self.events(), [(42, "]", True), (42, "]", False)])
+        self.api.mouse.assert_not_called()
 
     def test_pending_focus_timeout_requires_recovery_without_posting(self):
         from ok.device.macos import MacFocusPending

@@ -158,6 +158,32 @@ class MacTests(unittest.TestCase):
 
 @unittest.skipUnless(IS_MACOS, "requires Quartz")
 class TestQuartz(unittest.TestCase):
+    def test_input_uses_one_native_list_per_check_without_caching(self):
+        from ok.device import macos_native as native
+        from ok.device.playcover import InputBlocked
+        w = Window(2, 20, 'demo', 'Demo', 'Demo', 'Main', (0, 0, 800, 600))
+        device = MacInteraction(MacCapture(w, threading.Event(), native), mode='auto')
+        with (patch.object(native, 'windows', side_effect=[[w], []]) as windows,
+              patch.object(native, 'NSWorkspace') as ws, patch.object(native, 'accessible', return_value=True)):
+            ws.sharedWorkspace.return_value.frontmostApplication.return_value.processIdentifier.return_value = 30
+            self.assertTrue(device.keyboard())
+            self.assertEqual(windows.call_count, 1)
+            with self.assertRaisesRegex(InputBlocked, 'missing'):
+                device.keyboard()
+            self.assertEqual(windows.call_count, 2)
+
+    def test_locked_session_never_retries_an_empty_list(self):
+        from ok.device import macos_native as native
+        from ok.device.playcover import InputBlocked
+        w = Window(2, 20, 'demo', 'Demo', 'Demo', 'Main', (0, 0, 800, 600))
+        device = MacInteraction(MacCapture(w, threading.Event(), native), mode='auto')
+        with (patch.object(native.Q, 'CGSessionCopyCurrentDictionary', return_value={'CGSSessionScreenIsLocked': True}),
+              patch.object(native.Q, 'CGWindowListCopyWindowInfo') as windows,
+              patch.object(native, 'accessible', return_value=True)):
+            with self.assertRaisesRegex(InputBlocked, 'locked'):
+                device.keyboard()
+            windows.assert_not_called()
+
     def test_overlay_requires_a_verified_hit_on_the_game(self):
         import ApplicationServices as ax
         from ok.device import macos_native as native
@@ -221,6 +247,25 @@ class TestQuartz(unittest.TestCase):
             with self.assertRaises(MacFocusPending):
                 native.foreground(target, report_transition=True)
 
+    def test_stalled_capture_cannot_supply_a_later_request(self):
+        from ok.device import macos_native as native
+        release = threading.Event()
+        lock = threading.Lock()
+        with (patch.object(native, '_capture_lock', lock),
+              patch.object(native, '_capture_timeout', .03),
+              patch.object(native, '_quartz_frame', side_effect=lambda _: release.wait(2)) as capture,
+              patch.object(native, '_fallback_frame', side_effect=lambda wid: wid)):
+            try:
+                self.assertEqual(native.frame(12), 12)
+                self.assertEqual(native.frame(13), 13)
+                capture.assert_called_once_with(12)
+            finally:
+                release.set()
+            self.assertTrue(lock.acquire(timeout=1))
+            lock.release()
+            capture.side_effect = lambda _: 'fresh'
+            self.assertEqual(native.frame(14), 'fresh')
+
     def test_cgimage_with_padded_rows_to_bgr(self):
         from ok.device import macos_native as native
         q = native.Q
@@ -249,9 +294,10 @@ class TestQuartz(unittest.TestCase):
         from ok.device import macos_native as native
         q = native.Q
         target, callback = Mock(), Mock(return_value=True)
-        with patch('pynput.keyboard.Listener') as listener:
-            native.physical_key_listener(lambda: target, ['a'], callback)
-            intercept = listener.call_args.kwargs['darwin_intercept']
+        from pynput._util.darwin import ListenerMixin
+        listener = native.physical_key_listener(lambda: target, ['a'], callback)
+        self.assertIs(type(listener)._run, ListenerMixin._run)
+        intercept = listener._intercept
         event = q.CGEventCreateKeyboardEvent(None, native.KEYCODES['a'], True)
         target.is_foreground.return_value = True
         q.CGEventSetIntegerValueField(event, q.kCGEventSourceUnixProcessID, 7)

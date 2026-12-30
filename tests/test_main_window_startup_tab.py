@@ -6,6 +6,32 @@ from ok.ui.qt.MainWindow import MainWindow, game_starting_or_started, request_py
 
 
 class TestMainWindowStartupTab(unittest.TestCase):
+    def test_non_windows_keeps_tasks_without_loading_windows_schedules(self):
+        task = SimpleNamespace(support_schedule_task=True)
+        window = SimpleNamespace(executor=SimpleNamespace(onetime_tasks=[task]), schedule_tab=None,
+                                 add_page=Mock())
+        with patch('ok.ui.qt.MainWindow.IS_WINDOWS', False), \
+                patch('ok.ui.qt.tasks.schedule_index_sync.resolve_current_schedule_task') as resolve, \
+                patch('ok.ui.qt.tasks.ScheduleTaskTab.ScheduleTaskTab') as schedule:
+            MainWindow._add_schedule_tab(window)
+        schedule.assert_not_called()
+        resolve.assert_not_called()
+        window.add_page.assert_not_called()
+        self.assertIsNone(window.schedule_tab)
+        self.assertTrue(task.support_schedule_task)
+
+    def test_windows_adds_schedule_for_hidden_schedulable_task(self):
+        task = SimpleNamespace(support_schedule_task=True, visible=False)
+        window = SimpleNamespace(executor=SimpleNamespace(onetime_tasks=[task]), schedule_tab=None,
+                                 add_page=Mock(), config={}, tr=str)
+        with patch('ok.ui.qt.MainWindow.IS_WINDOWS', True), \
+                patch('ok.ui.qt.tasks.schedule_index_sync.resolve_current_schedule_task') as resolve, \
+                patch('ok.ui.qt.tasks.ScheduleTaskTab.ScheduleTaskTab') as schedule:
+            MainWindow._add_schedule_tab(window)
+        resolve.assert_called_once_with()
+        schedule.assert_called_once_with(config=window.config)
+        window.add_page.assert_called_once_with(schedule.return_value, 'calendar', 'Schedule', 'run')
+
     def test_idle_game_allows_update_check(self):
         self.assertFalse(game_starting_or_started(
             start_controller=SimpleNamespace(starting=False), executor=SimpleNamespace(paused=True)))

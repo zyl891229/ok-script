@@ -21,6 +21,7 @@ from ok.ui.qt.tasks.PythonHighlighter import PythonHighlighter
 from ok.ui.qt.tasks.TemplateFactory import TemplateFactory, get_templates, filter_templates
 from ok.util.explorer import reveal_in_explorer
 from ok.util.logger import Logger
+from ok.util.os_support import IS_WINDOWS
 
 logger = Logger.get_logger(__name__)
 
@@ -348,6 +349,7 @@ class EditTaskTab(QWidget):
         self.tools_layout.addWidget(self.guide_button)
 
         self.record_button = Button(self.tr("Record"), "camera")
+        self.record_button.setVisible(IS_WINDOWS)
         self.record_button.clicked.connect(self.toggle_record)
         self.tools_layout.addWidget(self.record_button)
 
@@ -615,9 +617,11 @@ class EditTaskTab(QWidget):
         self.run_button.set_icon("pause" if recording else "play")
         self.run_button.clicked.disconnect()
         self.run_button.clicked.connect(self.toggle_record if recording else self.run_task)
-        self.record_button.setVisible(not recording)
+        self.record_button.setVisible(IS_WINDOWS and not recording)
 
     def toggle_record(self):
+        if not IS_WINDOWS:
+            return
         from .RecordScript import recorder
 
         if not recorder.is_recording:

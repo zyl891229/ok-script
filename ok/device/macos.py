@@ -10,7 +10,7 @@ from pathlib import PureWindowsPath
 from ok.device.capture_methods.base import BaseCaptureMethod
 from ok.device.interaction_methods.base import BaseInteraction
 from ok.device.interaction_methods.drag import drag_path, perform_drag
-from ok.device.playcover import InputBlocked, button_point, mapping_session, movement_keys
+from ok.device.playcover import InputBlocked, button_point, mapped_button, mapping_session, movement_keys
 from ok.util.collection import parse_ratio
 from ok.util.os_support import MACOS, require_os
 
@@ -126,6 +126,10 @@ def bind(device, spec, exit_event):
                                 foreground_keys=spec.get('foreground_keys', ()))
 
 
+class _WindowMissing(InputBlocked):
+    """No observable window or competing identity in this sample."""
+
+
 class MacCapture(BaseCaptureMethod):
     name = 'Quartz'
     # The framework exposes the selected native window through task.hwnd.
@@ -173,8 +177,44 @@ class MacCapture(BaseCaptureMethod):
         return any((w.id, w.pid, w.bundle_id, w.rect) == (target.id, target.pid, target.bundle_id, target.rect)
                    for w in self.api.windows())
 
+    def focus(self, *, strict=False):
+        """Use one fresh Quartz enumeration for target identity and process window order."""
+        if self.exit_event.is_set():
+            if strict:
+                raise InputBlocked("capture stopped")
+            return None
+        return self._window_focus(strict=strict)
+
+    def _window_focus(self, *, strict=False):
+        target = self.window
+        try:
+            if self.closed:
+                raise InputBlocked("capture closed")
+            snapshot = tuple(w for w in self.api.windows(strict=strict)
+                             if w.pid == target.pid or w.id == target.id)
+            selected = next((w for w in snapshot if w.id == target.id), None)
+            if selected is not None:
+                if selected.pid != target.pid:
+                    raise InputBlocked(f"PID changed to {selected.pid}")
+                if selected.bundle_id != target.bundle_id:
+                    raise InputBlocked(f"bundle changed from {target.bundle_id!r} to {selected.bundle_id!r}")
+                if selected.rect != target.rect:
+                    raise InputBlocked(f"bounds changed from {target.rect} to {selected.rect}")
+            if not snapshot:
+                raise _WindowMissing("target missing from visible window list")
+            if snapshot[0].id != target.id:
+                raise InputBlocked(f"front window changed to {snapshot[0].id}")
+            front = self.api.foreground(target, report_transition=strict, snapshot=snapshot)
+            if front is None and strict:
+                raise InputBlocked("foreground verification unavailable")
+            return front
+        except InputBlocked as error:
+            if strict:
+                raise type(error)(f"window={target.id} pid={target.pid}: {error}") from error
+            return None
+
     def clickable(self):
-        return self.connected() and self.api.foreground(self.window)
+        return self.focus() is True
 
     def do_get_frame(self):
         if not self.connected():
@@ -241,6 +281,7 @@ class MacInteraction(BaseInteraction):
         if any(keys and len(keys) != 4 for keys in (self.camera, self.movement)):
             raise ValueError('Direction keys must be ordered up, right, down, left')
         self.foreground_keys = frozenset(foreground_keys)
+        self._pointer = threading.local()
         self._task = self._session = self._verify = None
         self._owner = self._backend = None
         self._mapped_button = None
@@ -289,7 +330,9 @@ class MacInteraction(BaseInteraction):
         c = self.capture
         if not restoring and self._session is not None:
             self._guard()
-        elif not c.connected() or not c.api.accessible() or c.api.foreground(c.window) is None:
+        # Shutdown sets exit_event before the profile context unwinds. Only
+        # the restoration shortcut may run then, after a fresh ownership check.
+        elif not c.api.accessible() or (c._window_focus() if restoring else c.focus()) is None:
             raise InputBlocked('Cannot reload PlayCover for a stale or locked target')
         c.api.key(c.window.pid, ']', True, held={'cmd'})
         try:
@@ -297,6 +340,17 @@ class MacInteraction(BaseInteraction):
         finally:
             c.api.key(c.window.pid, ']', False)
         time.sleep(.45)
+
+    def _profile_reload(self):
+        restoring = False
+
+        def reload():
+            nonlocal restoring
+            initial = not restoring
+            restoring = True
+            self._reload_profile(restoring=not initial)
+
+        return reload
 
     def _ensure_profile(self):
         if not self.profile:
@@ -306,16 +360,8 @@ class MacInteraction(BaseInteraction):
         if self._verify is None:
             # A failed activation may roll back before enter_context returns.
             # Cleanup must not run the task's frame callbacks a second time.
-            restoring = False
-
-            def reload():
-                nonlocal restoring
-                initial = not restoring
-                restoring = True
-                self._reload_profile(restoring=not initial)
-
             self._verify = self._session.enter_context(
-                mapping_session(self.profile, self.capture.window.bundle_id, reload))
+                mapping_session(self.profile, self.capture.window.bundle_id, self._profile_reload()))
         else:
             self._verify()
 
@@ -367,9 +413,7 @@ class MacInteraction(BaseInteraction):
         self._set_backend('touch')
 
     def can_drive(self):
-        if not self.capture.connected():
-            return False
-        front = self.capture.api.foreground(self.capture.window)
+        front = self.capture.focus()
         return front is not None and (self.mode != 'foreground' or front)
 
     def can_resume_input(self, cause):
@@ -398,12 +442,23 @@ class MacInteraction(BaseInteraction):
         # Same polling budget as the desktop focus check. Never wait with a
         # held gesture, or replay a pointer action computed from an older frame.
         deadline = time.monotonic() + 1.0
+        rechecked = False
         while True:
             self._check_task()
-            if not c.connected() or not c.api.accessible():
-                raise InputBlocked("macOS input unavailable: check target, lock state and Accessibility permission")
+            if not c.api.accessible():
+                raise InputBlocked(f"window={c.hwnd} pid={c.window.pid}: Accessibility permission unavailable")
             try:
-                front = c.api.foreground(c.window, report_transition=True)
+                front = c.focus(strict=True)
+            except _WindowMissing as error:
+                # Never wait on a held input or a pointer target. A missing sample
+                # cannot safely be used for a frame check, either.
+                if rechecked or not can_wait or self.session_task is None or self.has_held_inputs:
+                    raise
+                logger.warning("%s; rechecking before input", error)
+                if c.exit_event.wait(.02) or time.monotonic() >= deadline:
+                    raise
+                rechecked = True
+                continue
             except MacFocusPending:
                 if not can_wait or self.session_task is None or self.has_held_inputs or time.monotonic() >= deadline:
                     raise
@@ -413,8 +468,6 @@ class MacInteraction(BaseInteraction):
                 if time.monotonic() >= deadline:
                     raise
                 continue
-            if front is None:
-                raise InputBlocked("Cannot verify the target process's front window")
             return front
 
     def _guard(self, point=None):
@@ -425,7 +478,7 @@ class MacInteraction(BaseInteraction):
             if point is not None or (self._button and not self._mapped_button):
                 raise MacFocusError("Cannot confirm foreground during pointer input") from exc
             raise
-        if self.mode == 'foreground' and not front:
+        if not front and (self.mode == 'foreground' or getattr(self._pointer, 'text_entry', False)):
             raise MacFocusError("macOS target lost focus")
         if point is not None and (self.mode == 'background' or not front or not c.api.uncovered(c.window, point)):
             raise MacFocusError("Pointer input requires an unobstructed foreground target")
@@ -435,16 +488,18 @@ class MacInteraction(BaseInteraction):
         with self.input_lock:
             key = self.normalize_key(key)
             self.authorize(key)
-            if key in self.foreground_keys:
+            mapped = self.mapped_pointer_enabled and key in self._pointer.mapping[1]
+            if key in self.foreground_keys and not mapped:
                 self.foreground_only(key)
             if self.keyboard():
-                target = self.bindings.get(key, key if key in self.movement else None)
+                target = self.bindings.get(key, key if key in self.movement or mapped else None)
                 if target is None and self.profile:
                     raise InputBlocked(f'No confirmed background binding for {key}')
                 self._ensure_profile()
                 if self.keyboard() and target is not None:
                     return self._press(key, target)
-            return self._press(key, self.resolve_key(key))
+            target = key if getattr(self._pointer, 'text_entry', False) else self.resolve_key(key)
+            return self._press(key, target)
 
     def _press(self, key, target):
         target, count = self._held.get(key, (target, 0))
@@ -482,7 +537,12 @@ class MacInteraction(BaseInteraction):
                 return False
             if keyboard is not None and self.keyboard() != keyboard:
                 return False
-            self._guard(self._point if self._button and not self._mapped_button else None)
+            # keyboard() already checked identity and focus for this tick.
+            # A physical drag still needs to check the actual pointer target.
+            if self._button and not self._mapped_button:
+                self._guard(self._point)
+            elif keyboard is None:
+                self._guard()
             if time.monotonic() < end:
                 self.watch()
         return True
@@ -577,9 +637,72 @@ class MacInteraction(BaseInteraction):
                 self._button = None
             return True
 
+    @contextmanager
+    def mapped_pointer(self, key, shortcuts=()):
+        previous = getattr(self._pointer, 'mapping', None)
+        self._pointer.mapping = (key, frozenset(shortcuts))
+        try:
+            yield
+        finally:
+            self._pointer.mapping = previous
+
+    @contextmanager
+    def foreground_text_keys(self):
+        """Require fresh field recognition after waiting and never redirect digits to a background action."""
+        if self.keyboard():
+            self.foreground_only('text input')
+            yield False
+            return
+        previous = getattr(self._pointer, 'text_entry', False)
+        self._pointer.text_entry = True
+        try:
+            yield True
+        finally:
+            self._pointer.text_entry = previous
+
+    @property
+    def mapped_pointer_enabled(self):
+        return bool(self.profile and self.session_task is not None and getattr(self._pointer, 'mapping', None))
+
+    def _mapped_tap(self, x, y, duration):
+        c = self.capture
+        c.get_abs_cords(x, y)
+        if self.has_held_inputs:
+            raise InputBlocked('Cannot reload a pointer binding during a held gesture')
+        self._ensure_profile()
+        key = self._pointer.mapping[0]
+        with mapped_button(self._verify, self.profile, key, x/c.width, y/c.height, self._profile_reload()) as verify:
+            self.watch()
+            verify()
+            if self._paused() or not self.keyboard():
+                return False
+            self._press(key, key)
+            try:
+                self._wait(max(.09, duration), keyboard=True)
+            finally:
+                self.send_key_up(key)
+        self._verify()
+        return True
+
+    def pan(self, dx, dy):
+        """Use one joystick displacement. The caller measures the next frame before repeating."""
+        with self.input_lock:
+            self.authorize('drag')
+            if not self.mapped_pointer_enabled or not self.camera or not self.keyboard():
+                return False
+            if self.has_held_inputs:
+                raise InputBlocked('Cannot pan during another gesture')
+            up, right, down, left = self.camera
+            key = (right if dx > 0 else left) if abs(dx) > abs(dy) else (down if dy > 0 else up)
+            if dx or dy:
+                self._hold((key,), .22)
+            return True
+
     def click(self, x=-1, y=-1, move_back=False, name=None, down_time=.05, move=True, key="left", *, keep_cursor=False):
         with self.input_lock:
             self.authorize('mouse:' + key)
+            if self.mapped_pointer_enabled and key == 'left' and x >= 0 and y >= 0 and self.keyboard():
+                return self._mapped_tap(x, y, down_time)
             if not self._mouse_binding(x, y, name, key):
                 self.foreground_only(name or 'pointer click')
             pointer = not self.keyboard()
@@ -654,9 +777,51 @@ class MacInteraction(BaseInteraction):
             finally:
                 self.mouse_up()
 
+    def _scroll_touch(self, direction):
+        # Starting a stick only places a touch. Reverse it before lifting to
+        # produce a continuous vertical drag without moving the system cursor.
+        up, _, down, _ = self.camera
+        first, last = (down, up) if direction < 0 else (up, down)
+        with ExitStack() as held:
+            self._press(first, first)
+            held.callback(self.send_key_up, first)
+            if not self._wait(.14, keyboard=True):
+                return False
+            self._press(last, last)
+            held.callback(self.send_key_up, last)
+            if not self._wait(.08, keyboard=True):
+                return False
+            self.send_key_up(first)
+            return self._wait(.24, keyboard=True)
+
+    scroll_stick = None  # (wheel ticks per drag, PlayCover stick size) from the application
+
+    def _mapped_scroll(self, x, y, amount):
+        if not amount:
+            return
+        if self.has_held_inputs:
+            raise InputBlocked('Cannot scroll during a held gesture')
+        c = self.capture
+        c.get_abs_cords(x, y)
+        self._ensure_profile()
+        ticks, size = self.scroll_stick
+        strokes = math.ceil(abs(amount) / ticks)
+        size *= abs(amount) / (ticks * strokes)
+        with mapped_button(self._verify, self.profile, None, x/c.width, y/c.height,
+                           self._profile_reload(), stick_size=size) as verify:
+            for index in range(strokes):
+                if index and not self._wait(.27, keyboard=True):
+                    return
+                self.watch()
+                verify()
+                if self._paused() or not self.keyboard() or not self._scroll_touch(amount):
+                    return
+
     def scroll(self, x, y, scroll_amount):
         with self.input_lock:
             self.authorize("scroll")
+            if self.mapped_pointer_enabled and self.camera and self.scroll_stick and self.keyboard():
+                return self._mapped_scroll(x, y, scroll_amount)
             self.move(x, y)
             self._guard(self._point)
             self.capture.api.scroll(scroll_amount)
