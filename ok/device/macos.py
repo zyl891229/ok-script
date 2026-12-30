@@ -328,6 +328,8 @@ class _GestureEnded(Exception):
 
 class MacInteraction(BaseInteraction):
     """Keep keyboard events PID-scoped. Only a verified foreground target accepts pointer input."""
+    mapped_tap_seconds = .09
+
     def __init__(self, capture, mode='foreground', bindings=None, *, profile=None, camera=None,
                  movement=None, foreground_keys=(), camera_step=None):
         super().__init__(capture)
@@ -390,6 +392,20 @@ class MacInteraction(BaseInteraction):
             if session is not None:
                 session.close()
 
+    _reload_press = .08
+    _reload_settle = .45
+
+    @property
+    def input_setup_seconds(self):
+        """Completed keymap wait intervals on this input thread, excluding gameplay."""
+        return getattr(self._pointer, 'setup_seconds', 0.0)
+
+    def pointer_setup_budget(self, clicks):
+        """Allow two map reloads and one bounded stream wait per verified tap."""
+        if not self.mapped_pointer_enabled or not self.keyboard():
+            return 0.0
+        return max(0, clicks) * (2 * (self._reload_press + self._reload_settle) + STREAM_FRAME_TIMEOUT)
+
     def _reload_profile(self, *, restoring=False):
         c = self.capture
         if not restoring and self._session is not None:
@@ -400,10 +416,11 @@ class MacInteraction(BaseInteraction):
             raise InputBlocked('Cannot reload PlayCover for a stale or locked target')
         c.api.key(c.window.pid, ']', True, held={'cmd'})
         try:
-            time.sleep(.08)
+            time.sleep(self._reload_press)
         finally:
             c.api.key(c.window.pid, ']', False)
-        time.sleep(.45)
+        time.sleep(self._reload_settle)
+        self._pointer.setup_seconds = self.input_setup_seconds + self._reload_press + self._reload_settle
 
     def _profile_reload(self):
         restoring = False
@@ -638,6 +655,9 @@ class MacInteraction(BaseInteraction):
         with self.input_lock:
             self.send_key_down(key)
             try:
+                if (self._backend == 'keyboard' and self.mapped_pointer_enabled
+                        and self.normalize_key(key) in self._pointer.mapping[1]):
+                    down_time = max(down_time, self.mapped_tap_seconds)
                 self._wait(down_time, keyboard=self._backend == 'keyboard')
             finally:
                 self.send_key_up(key)
@@ -742,7 +762,7 @@ class MacInteraction(BaseInteraction):
                 return False
             self._press(key, key)
             try:
-                self._wait(max(.09, duration), keyboard=True)
+                self._wait(max(self.mapped_tap_seconds, duration), keyboard=True)
             finally:
                 self.send_key_up(key)
         self._verify()

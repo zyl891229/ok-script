@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -160,7 +161,18 @@ class TestTaskExecutorQueue(unittest.TestCase):
         executor._frame = None
         executor._last_frame_time = time.time()
         executor.reset_scene = lambda check_enabled=True: None
-        interaction = SimpleNamespace(on_run=Mock())
+        class Interaction:
+            @contextmanager
+            def input_session(self, current):
+                events.append("enter")
+                try:
+                    yield
+                finally:
+                    events.append("leave")
+
+        interaction = Interaction()
+        interaction.on_destroy = Mock()
+        interaction.on_run = Mock()
         executor.device_manager = SimpleNamespace(interaction=interaction)
 
         task = SimpleNamespace(
@@ -188,7 +200,7 @@ class TestTaskExecutorQueue(unittest.TestCase):
                 patch.object(task_executor_module, "prevent_sleeping"):
             executor.execute()
 
-        self.assertEqual(["on_run", "next_frame", "run"], events)
+        self.assertEqual(["enter", "on_run", "next_frame", "run", "leave"], events)
 
     def test_sleep_in_child_session_does_not_hang_when_should_capture_is_false(self):
         executor = self.make_executor([])

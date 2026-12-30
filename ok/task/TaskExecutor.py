@@ -3,6 +3,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
+from contextlib import nullcontext
 
 from ok.core.events import communicate
 from ok.core.notifications import alert_info
@@ -812,13 +813,13 @@ class TaskExecutor:
         if not is_trigger_task and self.interaction is not None:
             self.interaction.on_run()
 
-    def _run_with_input(self, task):
-        # Pin teardown to the device that started the task, including on cancellation.
+    def _input_session(self, task):
+        # Startup hooks can navigate before run(), so they need the same
+        # guarded input session, including cancellation and keymap teardown.
         interaction = self.interaction
         if getattr(type(interaction), 'input_session', None) is None:
-            return task.run()
-        with interaction.input_session(task):
-            return task.run()
+            return nullcontext()
+        return interaction.input_session(task)
 
     def execute(self):
         logger.info(f"start execute")
@@ -849,25 +850,27 @@ class TaskExecutor:
                 self.current_task = task
                 if not is_trigger_task:
                     communicate.task.emit(task)
-                self._prepare_task_for_run(is_trigger_task)
-                if cycled or self._frame is None:
-                    if self.next_frame(time_out=4) is None and is_trigger_task:
-                        logger.info("no frame available, skip remaining trigger tasks")
-                        self.trigger_task_index = len(self.trigger_tasks) - 1
-                        continue
-                if is_trigger_task:
-                    if self._run_with_input(task):
-                        self.trigger_task_index = -1
-                        self.reset_scene()
-                        continue
-                else:
-                    prevent_sleeping(True)
-                    try:
-                        logger.debug(f'start running onetime_task {task.name}')
-                        result = self._run_with_input(task)
-                        logger.debug(f'end running onetime_task {task.name}')
-                    finally:
-                        prevent_sleeping(False)
+                with self._input_session(task):
+                    self._prepare_task_for_run(is_trigger_task)
+                    if cycled or self._frame is None:
+                        if self.next_frame(time_out=4) is None and is_trigger_task:
+                            logger.info("no frame available, skip remaining trigger tasks")
+                            self.trigger_task_index = len(self.trigger_tasks) - 1
+                            continue
+                    if is_trigger_task:
+                        if task.run():
+                            self.trigger_task_index = -1
+                            self.reset_scene()
+                            continue
+                    else:
+                        prevent_sleeping(True)
+                        try:
+                            logger.debug(f'start running onetime_task {task.name}')
+                            result = task.run()
+                            logger.debug(f'end running onetime_task {task.name}')
+                        finally:
+                            prevent_sleeping(False)
+                if not is_trigger_task:
                     task.disable()
                     communicate.task_done.emit(task)
                     if task.exit_after_task or task.config.get('Exit After Task'):

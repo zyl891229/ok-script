@@ -177,6 +177,14 @@ class RoutingTests(unittest.TestCase):
         self.api.mouse.assert_not_called()
         self.api.scroll.assert_not_called()
 
+    def test_only_background_mapped_clicks_budget_both_keymap_reloads(self):
+        self.device.profile = 'test.playmap'
+        self.assertEqual(self.device.pointer_setup_budget(3), 0)
+        with self.device.mapped_pointer('f2'):
+            self.assertAlmostEqual(self.device.pointer_setup_budget(3), 3 * (2 * (.08 + .45) + .6))
+            self.api.foreground.return_value = True
+            self.assertEqual(self.device.pointer_setup_budget(3), 0)
+
     def test_missing_sample_requires_fresh_same_identity(self):
         self.api.windows.reset_mock()
         self.api.windows.side_effect = [[], [self.capture.window]]
@@ -422,6 +430,7 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(InputBlocked):
                 self.device._reload_profile(restoring=True)
         self.assertEqual(self.events(), [(42, "]", True), (42, "]", False)])
+        self.assertAlmostEqual(self.device.input_setup_seconds, .53)
         self.api.mouse.assert_not_called()
 
     def test_pending_focus_timeout_requires_recovery_without_posting(self):
