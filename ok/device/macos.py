@@ -15,6 +15,7 @@ from ok.util.collection import parse_ratio
 from ok.util.os_support import MACOS, require_os
 
 logger = logging.getLogger(__name__)
+STREAM_FRAME_TIMEOUT = .6
 
 
 def native_api():
@@ -103,10 +104,44 @@ def discover(spec):
         left, top, right, bottom = _content_insets(w, spec, api)
         width, height = int(w.rect[2] - left - right), int(w.rect[3] - top - bottom)
         imei = f'mac_{w.id}'
-        devices[imei] = dict(imei=imei, device='macos', capture='Quartz', nick=w.title or w.owner,
+        devices[imei] = dict(imei=imei, device='macos', capture='ScreenCaptureKit', nick=w.title or w.owner,
                              model=w.bundle_id, address='', connected=True, width=width, height=height,
                              resolution=f'{width}x{height}', window_id=w.id, pid=w.pid)
     return devices
+
+
+def prepare_window(capture, resolution, requested, cancelled):
+    """Resize a window-frame-based target before binding the task's input session."""
+    if capture.exit_event.is_set() or cancelled():
+        return False
+    if not capture.connected():
+        raise RuntimeError("The selected game window changed before resize")
+    target = capture.window
+    x, y, width, height = target.rect
+    ratio = parse_ratio(resolution.get('ratio'))
+    min_w, min_h = resolution.get('min_size') or (0, 0)
+    if (not requested or tuple(requested) == (width, height)) and width >= min_w and height >= min_h:
+        if not ratio or abs(width - height * ratio) <= 1:
+            return True
+    left, top, available_w, available_h = capture.api.visible_area(target)
+    choices = [requested] if requested else resolution.get('resize_to', [])
+    size = next(((w, h) for w, h in choices if min_w <= w <= available_w and min_h <= h <= available_h
+                 and (not ratio or abs(w - h * ratio) <= 1)), None)
+    if not size:
+        raise RuntimeError("No supported window size fits the display's usable area")
+    w, h = size
+    rect = (min(max(x, left), left + available_w - w), min(max(y, top), top + available_h - h), w, h)
+    capture.api.resize_window(target, rect)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if capture.exit_event.wait(.1) or cancelled():
+            return False
+        current = next((v for v in capture.api.windows() if v.id == target.id), None)
+        if not current or (current.pid, current.bundle_id) != (target.pid, target.bundle_id):
+            raise RuntimeError("The selected game window changed during resize")
+        if current.rect == rect:
+            return True
+    raise RuntimeError("The game did not accept the requested window size")
 
 
 def bind(device, spec, exit_event):
@@ -131,7 +166,7 @@ class _WindowMissing(InputBlocked):
 
 
 class MacCapture(BaseCaptureMethod):
-    name = 'Quartz'
+    name = 'ScreenCaptureKit'
     # The framework exposes the selected native window through task.hwnd.
     # A Quartz window number is not a Win32 handle or a process id.
     exe_full_path = None
@@ -169,6 +204,8 @@ class MacCapture(BaseCaptureMethod):
             raise ValueError("insets must be four non-negative point offsets")
         self.insets = tuple(insets)
         self._geometry = None
+        self._source_lock = threading.Lock()
+        self._source = api.window_stream(window, exit_event)
 
     def connected(self):
         if self.closed or self.exit_event.is_set():
@@ -179,9 +216,9 @@ class MacCapture(BaseCaptureMethod):
 
     def focus(self, *, strict=False):
         """Use one fresh Quartz enumeration for target identity and process window order."""
-        if self.exit_event.is_set():
+        if self.exit_event.is_set() or self._source.input_blocked is True:
             if strict:
-                raise InputBlocked("capture stopped")
+                raise InputBlocked("capture stopped or awaiting a verified frame")
             return None
         return self._window_focus(strict=strict)
 
@@ -219,10 +256,13 @@ class MacCapture(BaseCaptureMethod):
     def do_get_frame(self):
         if not self.connected():
             return None
-        if not self.api.screen_access():
-            raise PermissionError("Allow screen recording for the host application in macOS Settings")
-        frame = self.api.frame(self.window.id)
-        if frame is None or not self.connected():
+        with self._source_lock:
+            source = self._source
+        frame = source.read()
+        if (frame is None and source.retry_pending is True and source is self._source
+                and self.connected()):
+            frame = source.read()
+        if frame is None or source is not self._source or not self.connected():
             return None
         h, w = frame.shape[:2]
         sx, sy = w/self.window.rect[2], h/self.window.rect[3]
@@ -234,6 +274,12 @@ class MacCapture(BaseCaptureMethod):
         self._geometry = (sx, sy, x, y, x1-x, y1-y)
         return frame[y:y1, x:x1].copy() if any(self.insets) else frame
 
+    @property
+    def title_bar_pixels(self):
+        if not self._geometry or self.insets[1]:
+            return 0
+        return round(self.api.title_bar_height(self.window) * self._geometry[1])
+
     def get_abs_cords(self, x, y):
         if not self._geometry:
             raise RuntimeError("Capture a valid frame before sending pointer input")
@@ -242,9 +288,27 @@ class MacCapture(BaseCaptureMethod):
             raise ValueError("Point outside captured content")
         return (self.window.rect[0] + (x+left)/sx, self.window.rect[1] + (y+top)/sy)
 
+    def select_window(self):
+        with self._source_lock:
+            if not self.connected():
+                raise RuntimeError("Selected macOS window disappeared")
+            source = self.api.window_stream(self.window, self.exit_event)
+            old, self._source = self._source, source
+            self._geometry = None
+            old.close()
+            try:
+                source.present_picker()
+            except Exception:
+                source.close()
+                raise
+
     def close(self):
-        self.closed = True
-        self._geometry = None
+        with self._source_lock:
+            if self.closed:
+                return
+            self.closed = True
+            self._geometry = None
+            self._source.close()
 
     def stop(self):
         self.close()
@@ -728,11 +792,14 @@ class MacInteraction(BaseInteraction):
             self.foreground_only('swipe')
             self.capture.get_abs_cords(to_x, to_y)
             try:
-                perform_drag(from_x, from_y, to_x, to_y, duration/1000,
-                             down=self.mouse_down, up=lambda *_: self.mouse_up(), move_held=self.move,
-                             move=self.move, settle_time=settle_time, sleep=wait)
+                self._perform_swipe(from_x, from_y, to_x, to_y, duration, settle_time, wait)
             except _GestureEnded:
                 return False
+
+    def _perform_swipe(self, from_x, from_y, to_x, to_y, duration, settle_time, wait):
+        perform_drag(from_x, from_y, to_x, to_y, duration/1000,
+                     down=self.mouse_down, up=lambda *_: self.mouse_up(), move_held=self.move,
+                     move=self.move, settle_time=settle_time, sleep=wait)
 
     def smooth_drag(self, start, end, duration=.12):
         """Move an already pressed pointer. The caller owns the matching release."""

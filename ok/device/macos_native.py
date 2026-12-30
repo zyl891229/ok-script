@@ -1,11 +1,6 @@
 """Darwin-only Quartz and AppKit primitives. No activation or permission prompts."""
-import logging
-import subprocess
-import tempfile
 import threading
-from concurrent.futures import Future
 
-import numpy as np
 import Quartz as Q
 from AppKit import NSMakeRect, NSRunningApplication, NSWindow, NSWindowStyleMaskTitled, NSWorkspace
 from ApplicationServices import AXIsProcessTrusted
@@ -191,8 +186,9 @@ def physical_key_listener(window, keys, callback):
     return PhysicalListener(darwin_intercept=intercept)
 
 
-def screen_access():
-    return Q.CGPreflightScreenCaptureAccess()
+def window_stream(window, exit_event):
+    from ok.device.macos_stream import WindowStream
+    return WindowStream(window, exit_event)
 
 
 def _visible(*, strict=False):
@@ -226,6 +222,77 @@ def windows(*, strict=False):
         yield Window(int(info['kCGWindowNumber']), pid, str(app.bundleIdentifier() or ''),
                      str(info.get('kCGWindowOwnerName') or ''), str(url.lastPathComponent() if url else ''),
                      str(info.get('kCGWindowName') or ''), rect)
+
+
+def has_keymap_menu(window):
+    import ApplicationServices as ax
+
+    def read(element, attribute):
+        error, value = ax.AXUIElementCopyAttributeValue(element, attribute, None)
+        return None if error else value
+
+    if not accessible():
+        return False
+    app = ax.AXUIElementCreateApplication(window.pid)
+    ax.AXUIElementSetMessagingTimeout(app, .5)
+    bar = read(app, 'AXMenuBar')
+    for menu in (read(bar, 'AXChildren') or ()) if bar else ():
+        for submenu in read(menu, 'AXChildren') or ():
+            shortcuts = {read(item, 'AXMenuItemCmdChar') for item in read(submenu, 'AXChildren') or ()}
+            if {'K', ']'} <= shortcuts:
+                return True
+    return False
+
+
+def visible_area(window):
+    from AppKit import NSScreen
+
+    x, y, width, height = window.rect
+    screens = NSScreen.screens()
+    origin = screens[0].frame().size.height
+    for screen in screens:
+        frame = screen.frame()
+        if (frame.origin.x <= x + width / 2 < frame.origin.x + frame.size.width
+                and frame.origin.y <= origin - y - height / 2 < frame.origin.y + frame.size.height):
+            area = screen.visibleFrame()
+            return (area.origin.x, origin - area.origin.y - area.size.height, area.size.width, area.size.height)
+    raise RuntimeError("Cannot locate the game display")
+
+
+def resize_window(window, rect):
+    import ApplicationServices as ax
+
+    if not accessible():
+        raise PermissionError("Allow Accessibility for the automation host to resize the game")
+    app = ax.AXUIElementCreateApplication(window.pid)
+    error, main = ax.AXUIElementCopyAttributeValue(app, 'AXMainWindow', None)
+    if error or not main:
+        raise RuntimeError("Cannot access the selected game window")
+    for key, kind, expected in [('AXPosition', ax.kAXValueCGPointType, window.rect[:2]),
+                                ('AXSize', ax.kAXValueCGSizeType, window.rect[2:])]:
+        error, value = ax.AXUIElementCopyAttributeValue(main, key, None)
+        if error or not value:
+            raise RuntimeError("Cannot verify game window geometry")
+        valid, actual = ax.AXValueGetValue(value, kind, None)
+        if not valid or tuple(actual) != expected:
+            raise RuntimeError("The selected window is not the main game window")
+    if next((w for w in windows() if w.pid == window.pid), None) != window:
+        raise RuntimeError("The game window changed before resize")
+    x, y, w, h = rect
+    for key, kind, value in [('AXPosition', ax.kAXValueCGPointType, Q.CGPointMake(x, y)),
+                             ('AXSize', ax.kAXValueCGSizeType, Q.CGSizeMake(w, h))]:
+        if ax.AXUIElementSetAttributeValue(main, key, ax.AXValueCreate(kind, value)):
+            raise RuntimeError("Cannot set game window " + key)
+
+
+def title_bar_height(window):
+    x, y, width, height = window.rect
+    err, displays, count = Q.CGGetDisplaysWithPoint((x + width / 2, y + height / 2), 1, None, None)
+    if not err and count:
+        bounds = Q.CGDisplayBounds(displays[0])
+        if window.rect == (bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height):
+            return 0
+    return height - titled_content_height(width, height)
 
 
 def titled_content_height(width, height):
@@ -276,77 +343,6 @@ def uncovered(window, point):
                     return False
                 verified = True
     return False
-
-
-_capture_lock = threading.Lock()
-_capture_timeout = .6
-
-
-def _fallback_frame(window_id):
-    import cv2
-    # screencapture needs a seekable file. Keep the image in a private temporary directory.
-    with tempfile.TemporaryDirectory() as folder:
-        path = f'{folder}/window.tiff'
-        try:
-            subprocess.run(['/usr/sbin/screencapture', '-xo', '-t', 'tiff', f'-l{window_id}', path],
-                           check=True, timeout=1.5, stderr=subprocess.DEVNULL)
-        except subprocess.SubprocessError:
-            return None
-        return cv2.imread(path, cv2.IMREAD_COLOR)
-
-
-def frame(window_id):
-    # ScreenCaptureKit can block for a minute. Keep at most one outstanding
-    # Quartz call, and never hand a late frame to a subsequent request.
-    if not _capture_lock.acquire(blocking=False):
-        return _fallback_frame(window_id)
-    result = Future()
-
-    def capture():
-        try:
-            result.set_result(_quartz_frame(window_id))
-        except Exception as error:
-            result.set_exception(error)
-        finally:
-            _capture_lock.release()
-
-    try:
-        threading.Thread(target=capture, name='QuartzCapture', daemon=True).start()
-    except Exception:
-        _capture_lock.release()
-        raise
-    try:
-        return result.result(timeout=_capture_timeout)
-    except TimeoutError:
-        logging.getLogger(__name__).warning('Quartz stalled, using screencapture for window %s', window_id)
-        return _fallback_frame(window_id)
-
-
-def _quartz_frame(window_id):
-    image = Q.CGWindowListCreateImage(Q.CGRectNull, Q.kCGWindowListOptionIncludingWindow,
-                                      window_id, Q.kCGWindowImageBoundsIgnoreFraming)
-    if image is None:
-        return None
-    width, height = Q.CGImageGetWidth(image), Q.CGImageGetHeight(image)
-    stride = Q.CGImageGetBytesPerRow(image)
-    bits = Q.CGImageGetBitsPerPixel(image)
-    if Q.CGImageGetBitsPerComponent(image) != 8 or bits not in (24, 32):
-        raise ValueError("Unsupported Quartz pixel format")
-    channels = bits // 8
-    data = Q.CGDataProviderCopyData(Q.CGImageGetDataProvider(image))
-    if not data or stride < width*channels or len(data) < height*stride:
-        raise ValueError("Incomplete Quartz image")
-    # Row alignment is in bytes, including for packed 24-bit images.
-    pixels = np.ndarray((height, width, channels), dtype=np.uint8, buffer=data,
-                        strides=(stride, channels, 1))
-    if channels == 3:
-        return pixels[:, :, ::-1].copy()
-    info = Q.CGImageGetBitmapInfo(image)
-    little = info & Q.kCGBitmapByteOrderMask in (Q.kCGBitmapByteOrder32Little, Q.kCGBitmapByteOrderDefault)
-    first = info & Q.kCGBitmapAlphaInfoMask in (Q.kCGImageAlphaPremultipliedFirst,
-                                                Q.kCGImageAlphaFirst, Q.kCGImageAlphaNoneSkipFirst)
-    rgb = pixels[:, :, :3] if first == little else pixels[:, :, 1:]
-    return (rgb if little else rgb[:, :, ::-1]).copy()
 
 
 def _post(event, pid=None, flags=0):

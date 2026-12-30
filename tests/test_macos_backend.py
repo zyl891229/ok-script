@@ -17,8 +17,7 @@ class MacTests(unittest.TestCase):
         self.api.windows.return_value = [self.window]
         self.api.foreground.return_value = True
         self.api.accessible.return_value = True
-        self.api.screen_access.return_value = True
-        self.api.frame.return_value = np.zeros((600, 800, 3), np.uint8)
+        self.api.window_stream.return_value.read.return_value = np.zeros((600, 800, 3), np.uint8)
         self.capture = MacCapture(self.window, threading.Event(), self.api)
         self.input = MacInteraction(self.capture)
         self.addCleanup(self.input.on_destroy)
@@ -31,6 +30,39 @@ class MacTests(unittest.TestCase):
         self.assertEqual(resolve_target({'windows': win, 'macos': {'bundle_id': 'demo.bundle'}}),
                          {'bundle_id': 'demo.bundle'})
         self.assertEqual(win['capture_method'], ['WGC'])
+
+    def test_windowed_resize_preserves_supported_geometry_and_target(self):
+        from dataclasses import replace
+        from ok.device.macos import prepare_window
+
+        full = replace(self.window, rect=(100, 200, 1920, 1080))
+        resolution = {'ratio': '16:9', 'min_size': (1600, 900),
+                      'resize_to': [(2560, 1440), (1920, 1080), (1600, 900)]}
+        self.api.visible_area.return_value = (0, 30, 2560, 1340)
+        self.api.windows.side_effect = [[self.window], [full]]
+        self.assertTrue(prepare_window(self.capture, resolution, None, lambda: False))
+        self.api.resize_window.assert_called_once_with(self.window, (100, 200, 1920, 1080))
+        self.api.resize_window.reset_mock()
+        self.api.windows.side_effect = None
+        self.api.windows.return_value = [full]
+        self.capture.window = full
+        self.assertTrue(prepare_window(self.capture, resolution, None, lambda: False))
+        self.assertFalse(prepare_window(self.capture, resolution, (1600, 900), lambda: True))
+        self.api.windows.return_value = [replace(full, pid=99)]
+        with self.assertRaises(RuntimeError):
+            prepare_window(self.capture, resolution, (1600, 900), lambda: False)
+        self.api.resize_window.assert_not_called()
+
+    def test_window_stream_lifetime_is_the_binding_not_the_frame(self):
+        source = self.api.window_stream.return_value
+        self.capture.get_frame()
+        self.capture.get_frame()
+        self.api.window_stream.assert_called_once_with(self.window, self.capture.exit_event)
+        self.assertGreaterEqual(source.read.call_count, 2)
+        self.capture.close()
+        self.capture.close()
+        source.close.assert_called_once()
+        self.assertIsNone(self.capture.get_frame())
 
     def test_retina(self):
         self.assertEqual(self.capture.get_frame().shape, (600, 800, 3))
@@ -49,7 +81,7 @@ class MacTests(unittest.TestCase):
                                                    (384, (0, 0, 0, 0), 0)):
                 with self.subTest(height=height, explicit=explicit):
                     self.api.windows.return_value = [replace(self.window, rect=(100, 200, 640, height))]
-                    self.api.frame.return_value = np.zeros((height * 2, 1280, 3), np.uint8)
+                    self.api.window_stream.return_value.read.return_value = np.zeros((height * 2, 1280, 3), np.uint8)
                     spec = resolve_target(config)
                     if explicit is not None:
                         spec['insets'] = explicit
@@ -129,11 +161,34 @@ class MacTests(unittest.TestCase):
         self.assertIsInstance(manager.interaction, MacInteraction)
         self.assertTrue(manager.device_connected())
         self.assertIsNone(manager.get_local_overlay_source())
-        self.assertEqual(manager.get_preferred_capture(), 'Quartz')
+        self.assertEqual(manager.get_preferred_capture(), 'ScreenCaptureKit')
         self.assertEqual(manager.capture_method.get_frame().shape[:2], (600, 800))
         self.api.windows.return_value = []
         manager.do_refresh()
         self.assertFalse(manager.device_connected())
+
+    def test_pausing_and_starting_other_tasks_keep_the_picked_window(self):
+        manager = self._start_manager({'macos': {'bundle_id': self.window.bundle_id}})
+        capture = manager.capture_method
+        selected = Mock()
+        self.api.window_stream.return_value = selected
+        capture.select_window()
+        selected.input_blocked = True
+        with self.assertRaises(RuntimeError):
+            manager.interaction.send_key_down('a')
+        self.api.key.assert_not_called()
+        selected.input_blocked = False
+        selected.read.return_value = np.zeros((600, 800, 3), np.uint8)
+        manager.executor = Mock()
+        for paused in (False, True, False):
+            manager.executor.paused = paused
+            manager.do_start(notify=False)
+            self.assertIs(manager.capture_method, capture)
+            self.assertIsNotNone(capture.get_frame())
+        selected.present_picker.assert_called_once()
+        selected.close.assert_not_called()
+        manager.close()
+        selected.close.assert_called_once()
 
     def test_active_refresh_cannot_redirect_input_to_reused_window(self):
         from dataclasses import replace
@@ -246,36 +301,6 @@ class TestQuartz(unittest.TestCase):
             self.assertIsNone(native.foreground(target))
             with self.assertRaises(MacFocusPending):
                 native.foreground(target, report_transition=True)
-
-    def test_stalled_capture_cannot_supply_a_later_request(self):
-        from ok.device import macos_native as native
-        release = threading.Event()
-        lock = threading.Lock()
-        with (patch.object(native, '_capture_lock', lock),
-              patch.object(native, '_capture_timeout', .03),
-              patch.object(native, '_quartz_frame', side_effect=lambda _: release.wait(2)) as capture,
-              patch.object(native, '_fallback_frame', side_effect=lambda wid: wid)):
-            try:
-                self.assertEqual(native.frame(12), 12)
-                self.assertEqual(native.frame(13), 13)
-                capture.assert_called_once_with(12)
-            finally:
-                release.set()
-            self.assertTrue(lock.acquire(timeout=1))
-            lock.release()
-            capture.side_effect = lambda _: 'fresh'
-            self.assertEqual(native.frame(14), 'fresh')
-
-    def test_cgimage_with_padded_rows_to_bgr(self):
-        from ok.device import macos_native as native
-        q = native.Q
-        data = bytes([1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255, 0, 0, 0, 0])
-        provider = q.CGDataProviderCreateWithCFData(data)
-        image = q.CGImageCreate(1, 2, 8, 32, 8, q.CGColorSpaceCreateDeviceRGB(),
-                                q.kCGBitmapByteOrder32Little | q.kCGImageAlphaPremultipliedFirst,
-                                provider, None, False, q.kCGRenderingIntentDefault)
-        with patch.object(q, 'CGWindowListCreateImage', return_value=image):
-            np.testing.assert_array_equal(native.frame(1), [[[1, 2, 3]], [[4, 5, 6]]])
 
     def test_keyboard_events_keep_modifier_state_and_target_pid(self):
         from ok.device import macos_native as native

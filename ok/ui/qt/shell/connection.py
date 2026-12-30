@@ -155,6 +155,9 @@ class ConnectionPopover(Popover):
         self.screenshot_button = Button(_t("StartCard", "Capture"), "camera", size="small")
         self.screenshot_button.clicked.connect(self._capture)
         self.capture_finished.connect(self._on_capture_finished)
+        self.picker_button = Button("macOS · " + _t("SelectCaptureListView", "Game Window") + "…", size="small")
+        self.picker_button.setVisible(False)
+        self.picker_button.clicked.connect(self._pick_mac_window)
 
         self.capture_group = OptionGroup()
         self.capture_group.selected.connect(self._on_capture_picked)
@@ -194,6 +197,7 @@ class ConnectionPopover(Popover):
         layout.addLayout(pick_row)
         detail_row = QHBoxLayout()
         detail_row.addWidget(self.details_label, 1)
+        detail_row.addWidget(self.picker_button)
         detail_row.addWidget(self.screenshot_button)
         layout.addLayout(detail_row)
         layout.addSpacing(4)
@@ -236,6 +240,8 @@ class ConnectionPopover(Popover):
         device_manager = og.device_manager
         device = device_manager.get_preferred_device()
         editable = og.executor.paused
+        self.picker_button.setVisible(bool(device and device.get('device') == 'macos'))
+        self.picker_button.setEnabled(bool(editable and device and device.get('connected')))
         for widget in (self.window_combo, self.capture_group, self.interaction_group):
             widget.setEnabled(editable)
         if device is None:
@@ -264,6 +270,23 @@ class ConnectionPopover(Popover):
             og.device_manager.set_preferred_device(index=index)
             self._refresh_device_state()
             self.changed.emit()
+
+    def _pick_mac_window(self):
+        from ok import og
+        from ok.core.notifications import alert_error
+        from ok.device.macos import MacCapture
+
+        device = og.device_manager.get_preferred_device()
+        capture = og.device_manager.capture_method
+        if (not og.executor.paused or not isinstance(capture, MacCapture) or not device
+                or (device.get('window_id'), device.get('pid')) != (capture.window.id, capture.window.pid)):
+            alert_error(self.tr("Refresh the game window before sharing"))
+            return
+        self.close_popover()
+        try:
+            capture.select_window()
+        except Exception as exc:
+            alert_error(str(exc))
 
     def _refresh_devices(self) -> None:
         from ok import og

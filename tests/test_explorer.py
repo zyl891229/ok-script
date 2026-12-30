@@ -4,6 +4,18 @@ from unittest.mock import patch
 from ok.util import explorer
 
 
+def test_macos_reveals_export_without_opening_it(tmp_path):
+    archive = tmp_path / '任务 记录.zip'
+    archive.touch()
+    with (patch.object(explorer.sys, 'platform', 'darwin'),
+          patch('shutil.which', return_value='/usr/bin/open'),
+          patch('subprocess.Popen') as launch):
+        assert explorer.reveal_in_explorer(archive)
+        assert launch.call_args.args[0] == ['open', '-R', str(archive.resolve())]
+        assert explorer.open_explorer_folder(tmp_path)
+        assert launch.call_args.args[0] == ['open', str(tmp_path.resolve())]
+
+
 def test_open_explorer_folder_explores_exact_onedrive_directory(tmp_path):
     screenshots = (
         tmp_path / "Users" / "ok" / "OneDrive" / "Documents" / "screenshots"

@@ -139,7 +139,7 @@ class RoutingTests(unittest.TestCase):
         window = Window(9, 42, 'demo', 'Demo', 'Demo', '', (0, 0, 800, 600))
         self.api.windows.return_value = [window]
         self.api.foreground.return_value = False
-        self.api.frame.return_value = np.zeros((600, 800, 3), np.uint8)
+        self.api.window_stream.return_value.read.return_value = np.zeros((600, 800, 3), np.uint8)
         self.capture = MacCapture(window, threading.Event(), self.api)
         self.capture.get_frame()
         self.device = MacInteraction(self.capture, mode='auto', bindings={'mouse:left': 'f2', 'x': 'f3'},

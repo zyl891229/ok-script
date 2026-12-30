@@ -18,6 +18,27 @@ extra if the application supplies PySide6 Essentials. Keep the editable install
 when starting an application with `uv run --no-sync`. A normal sync restores
 the dependencies in that application's lock file.
 
+## Window sharing
+
+On macOS 14 and later, the framework uses a ScreenCaptureKit window stream.
+With Screen Recording permission, the first frame request binds the selected
+game window automatically. To share just one window, pause the executor, open
+the connection panel, click **macOS · Game Window…**, then select that same
+window and confirm sharing. This requires a system version that exposes
+`SCContentFilter.includedWindows`. The picker rejects other windows, applications
+and full displays. The command-line runner requires existing recording permission.
+
+Each process keeps its own stream across tasks and pauses. Screen sharing can
+remain visible in the menu bar while idle. Ending sharing, quitting the process
+or replacing the device ends that session. A new window or a bounds change can
+require a new binding. The system picker grant is session-specific. Keep the
+application running between tasks if you want to reuse it.
+
+Frames contain video only, without the cursor or window shadow. A stale frame
+is never substituted for a new capture. The driver can retry an interrupted
+system connection once for the same window. It does not restart sharing after
+a user stop or a permission denial.
+
 ## Target and input
 
 During one-time tasks, including queues, the executor prevents both display
@@ -44,8 +65,8 @@ config["macos"] = {
   AppKit content size matches the application's declared aspect ratio and the
   full window does not. Manual insets are left, top, right and bottom in logical
   screen points. Task coordinates remain pixels relative to the cropped capture.
-- Foreground mode is the default. Quartz checks screen recording access and
-  Accessibility permission without requesting them. It rejects stale windows,
+- Foreground mode is the default. Input requires Accessibility permission
+  separately from screen sharing. The adapter rejects stale windows,
   changed bounds and locked sessions. Pointer actions require an unobstructed
   foreground window. Physical shortcut listeners also require input monitoring.
 - Keyboard events target the selected PID. In `auto` mode the adapter checks

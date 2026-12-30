@@ -6,6 +6,15 @@ from ok.ui.qt.MainWindow import MainWindow, game_starting_or_started, request_py
 
 
 class TestMainWindowStartupTab(unittest.TestCase):
+    def test_app_workbench_is_preferred_and_task_board_handles_navigation(self):
+        start, board = object(), object()
+        window = SimpleNamespace(start_tab=start, tasks_page=board, switch_to=Mock())
+        self.assertIs(MainWindow.startup_task_tab(window), start)
+        MainWindow.navigate_tab(window, 'onetime')
+        window.switch_to.assert_called_once_with(board)
+        MainWindow.navigate_tab(window, 'start')
+        window.switch_to.assert_called_with(start)
+
     def test_non_windows_keeps_tasks_without_loading_windows_schedules(self):
         task = SimpleNamespace(support_schedule_task=True)
         window = SimpleNamespace(executor=SimpleNamespace(onetime_tasks=[task]), schedule_tab=None,

@@ -191,7 +191,11 @@ class FeatureSet:
                 self.box_dict[feature_name] = Box(new_box.x, new_box.y, new_box.width, new_box.height,
                                                   new_box.confidence, feature_name)
                 if self.feature_processor:
+                    x, y = v.x, v.y
                     self.feature_processor(feature_name, v)
+                    # Keep named OCR/click regions aligned with a relocated template.
+                    self.box_dict[feature_name].x += v.x - x
+                    self.box_dict[feature_name].y += v.y - y
 
     def _feature_sources(self):
         yield self.coco_json, self.template_folder, None

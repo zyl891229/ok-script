@@ -1,3 +1,4 @@
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -5,7 +6,6 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
 from ok.feature.Box import Box
 from ok.task.TaskExecutor import TaskExecutor
 from ok.task.task import OCR
@@ -29,7 +29,10 @@ def test_native_region_is_relative_to_client_and_handles_odd_pitch(hdr):
         session.request_region(103, 59, 0, 0, 0, 5)
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows Graphics Capture')
 def test_region_session_resize_cancellation_and_fallback():
+    from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMethod
+
     window = SimpleNamespace(width=400, height=300, app_exit_event=threading.Event())
     with patch.object(WindowsGraphicsCaptureMethod, 'start_or_stop', return_value=True):
         method = WindowsGraphicsCaptureMethod(window)
@@ -68,6 +71,19 @@ def task():
         ocr_po_translation=None, text_fix={})
     with patch('ok.task.task.communicate'):
         yield operation, method, engine.ocr
+
+
+def test_named_region_processor_respects_explicit_override(task):
+    op, _, read = task
+    op.executor.config['ocr']['default']['region_processors'] = {'header': lambda image: image + 7}
+    box = Box(4, 6, 40, 32, name='header')
+    op.ocr(box=box)
+    assert read.call_args.args[0].min() == 7
+    op.ocr(box=box, frame_processor=lambda image: image + 3)
+    assert read.call_args.args[0].max() == 3
+    op.ocr(box=Box(4, 6, 40, 32, name='other'))
+    assert not read.call_args.args[0].any()
+    assert not op.executor.frame.any()
 
 
 def test_fresh_ocr_preserves_cache_scale_and_absolute_coordinates(task):

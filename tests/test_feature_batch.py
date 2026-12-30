@@ -19,6 +19,16 @@ def scene():
     return frame, features
 
 
+def test_relocated_template_keeps_named_region_in_sync():
+    frame, features = scene()
+    features.feature_processor = lambda name, f: setattr(f, 'y', f.y + 28)
+    template = Feature(frame[54:78, 34:64].copy(), 34, 26)
+    original = Box(34, 26, 30, 24)
+    features._merge_features({'header': template}, {'header': original})
+    assert features.get_box_by_name(frame, 'header').y == template.y == 54
+    assert original.y == 26
+
+
 def describe(boxes):
     return [(b.name, b.x, b.y, b.width, b.height, float(b.confidence)) for b in boxes]
 

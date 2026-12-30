@@ -107,7 +107,7 @@ class DeviceManager:
         self.device_dict = {}
         self.exit_event = exit_event
         self.resolution_dict = {}
-        default_capture = 'Quartz' if self.macos_config else 'windows' if windows_config else (
+        default_capture = 'ScreenCaptureKit' if self.macos_config else 'windows' if windows_config else (
             'browser' if app_config.get('browser') else 'adb')
         self.config = Config("devices",
                              {"preferred": "", "pc_full_path": "", 'capture': default_capture, 'selected_exe': '',
@@ -701,7 +701,7 @@ class DeviceManager:
             return []
         kind = device.get('device')
         if kind == 'macos':
-            return ['Quartz']
+            return ['ScreenCaptureKit']
         if kind == 'windows':
             configured = (self.windows_capture_config or {}).get('capture_method', [])
             methods = configured if isinstance(configured, list) else [configured]

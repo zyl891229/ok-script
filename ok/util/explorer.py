@@ -43,7 +43,7 @@ def _open_or_focus(folder, item_name=None, item_path=None):
         f'platform={sys.platform!r}'
     )
     if sys.platform != 'win32':
-        return _open_with_desktop_handler(folder)
+        return _open_with_desktop_handler(folder, item_path)
 
     if _focus_existing_explorer_window(folder, item_name):
         logger.info(f'Explorer focused existing window: folder={str(folder)!r}')
@@ -78,7 +78,7 @@ def _focus_explorer_after_launch(folder, item_name=None, attempts=20, delay=0.05
     return False
 
 
-def _open_with_desktop_handler(folder):
+def _open_with_desktop_handler(folder, item_path=None):
     """Open *folder* in the system file manager on macOS and Linux desktops."""
     import shutil
     import subprocess
@@ -86,8 +86,11 @@ def _open_with_desktop_handler(folder):
     if shutil.which(opener) is None:
         logger.warning(f'cannot open folder: {opener} is not available')
         return False
+    args = [opener, str(folder)]
+    if sys.platform == 'darwin' and item_path is not None and item_path.exists():
+        args = [opener, '-R', str(item_path)]
     try:
-        subprocess.Popen([opener, str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as error:
         logger.warning(f'cannot open folder with {opener}: {error}')
         return False

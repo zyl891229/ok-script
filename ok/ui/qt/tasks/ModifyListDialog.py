@@ -32,6 +32,7 @@ class ModifyListDialog(Dialog):
         self.option_search_box = None
         self._options_container = None
         panel = self.panel
+        self.widget = panel
 
         self.list_widget = QListWidget(panel)
         self.list_widget.setObjectName("featureList")

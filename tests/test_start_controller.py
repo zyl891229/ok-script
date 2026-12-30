@@ -289,7 +289,7 @@ class TestStartController(unittest.TestCase):
                 start_controller_module, 'execute') as execute:
             self.assertEqual(controller.check_device_error(),
                              controller.tr("{} is not connected, please select the game window.").format("Example"))
-            api.frame.assert_not_called()
+            api.window_stream.return_value.read.assert_not_called()
             execute.assert_not_called()
             api.windows.return_value = [window]
             self.assertTrue(manager.device_connected())

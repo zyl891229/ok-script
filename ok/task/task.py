@@ -857,6 +857,9 @@ class OCR(FindFeature):
             image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
         image, scale_factor = resize_image(image, frame_height, target_height)
+        if frame_processor is None and box.name:
+            engine = (self.executor.config.get('ocr') or {}).get(lib) or {}
+            frame_processor = engine.get('region_processors', {}).get(box.name)
         if frame_processor is not None:
             image = frame_processor(image)
         if det:

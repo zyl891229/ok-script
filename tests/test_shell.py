@@ -145,7 +145,7 @@ class TestConnectionOptions(unittest.TestCase):
         device = {"device": "macos", "nick": "Example"}
         manager = make_device_manager(device)
         self.assertIn("macOS", device_label(device))
-        self.assertEqual(["Quartz"], capture_options(manager, device)[2])
+        self.assertEqual(["ScreenCaptureKit"], capture_options(manager, device)[2])
         self.assertEqual("MacInteraction", interaction_options(manager, device)[0][0][0])
 
     def test_windows_capture_and_interaction_options(self):

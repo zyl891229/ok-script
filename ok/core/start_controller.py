@@ -464,6 +464,24 @@ class StartController:
         device = og.device_manager.get_preferred_device()
         logger.info(f'start_device: {device}')
 
+        if device and device['device'] == 'macos' and device.get('connected'):
+            manager = og.device_manager
+            spec = getattr(manager, 'macos_config', None) or {}
+            if spec.get('resize_outer_frame') and og.global_config.get_config('Basic Options').get(
+                    'Auto Resize Game Window', True):
+                from ok.device.macos import prepare_window
+                capture = manager.capture_method
+                if not capture or (capture.window.id, capture.window.pid) != (device['window_id'], device['pid']):
+                    raise RuntimeError("The selected game window is no longer available")
+                if not prepare_window(capture, self.config['supported_resolution'], self.requested_resize_size(),
+                                      self._cancelled):
+                    return False
+                manager.do_refresh(True)
+                current = manager.get_preferred_device()
+                if not current or (current.get('window_id'), current.get('pid')) != (device['window_id'], device['pid']):
+                    raise RuntimeError("The selected game window changed during startup")
+                initial_refresh_done = True
+
         if device and device['device'] == 'windows' and og.device_manager.uses_child_session():
             return self._start_child_session(device, initial_refresh_done)
 
@@ -487,7 +505,8 @@ class StartController:
         elif not self._wait_until_device_ready(refresh_first=not initial_refresh_done):
             return False
         # Here rather than in _do_start: tasks that restart the game call start_device directly.
-        self.resize_to_requested_size()
+        if not device or device['device'] != 'macos':
+            self.resize_to_requested_size()
         communicate.starting_emulator.emit(True, None, 0)
         return True
 

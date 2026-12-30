@@ -99,6 +99,7 @@ class MainWindow(KitWindow):
         self.main_window_config = Config('main_window', {'last_version': 'v0.0.0'})
         self.exit_event = exit_event
         self.tasks_page = None
+        self.start_tab = None
         self.version = version
         self.do_not_quit = False
         self.config = config
@@ -149,6 +150,12 @@ class MainWindow(KitWindow):
             for tab in custom_tabs:
                 tab_obj = init_class_by_name(tab[0], tab[1])
                 tab_obj.executor = executor
+                role = getattr(tab_obj, 'page_role', None)
+                if role == 'start':
+                    self.start_tab = tab_obj
+                    self.run_bar.hide()
+                elif role == 'onetime':
+                    self.tasks_page = tab_obj
                 if tab_obj.add_after_default_tabs:
                     after_custom_tabs.append(tab_obj)
                 else:
@@ -161,14 +168,15 @@ class MainWindow(KitWindow):
         self.imported_tabs = {}  # {file_name: tab_object}
 
         # One page for one-time and trigger tasks; task groups are its filter tabs.
-        from ok.ui.qt.tasks.tasks_page import TasksPage
-        self.tasks_page = TasksPage()
-        if self.tasks_page.has_tasks():
-            self.add_page(self.tasks_page, "tasks", self.tr('Tasks'), SECTION_RUN)
-        else:
-            self.tasks_page.dispose()
-            self.tasks_page.deleteLater()
-            self.tasks_page = None
+        if self.tasks_page is None:
+            from ok.ui.qt.tasks.tasks_page import TasksPage
+            self.tasks_page = TasksPage()
+            if self.tasks_page.has_tasks():
+                self.add_page(self.tasks_page, "tasks", self.tr('Tasks'), SECTION_RUN)
+            else:
+                self.tasks_page.dispose()
+                self.tasks_page.deleteLater()
+                self.tasks_page = None
 
         for tab_obj in after_custom_tabs:
             self.add_page(tab_obj, tab_obj.icon, self.app.tr(tab_obj.name), SECTION_GAME)
@@ -228,6 +236,8 @@ class MainWindow(KitWindow):
             self.add_page(self.child_session_tab, "monitor", self.tr('Child Session'), SECTION_RUN)
 
         def settings_page():
+            if page := config.get('gui', {}).get('settings_page'):
+                return init_class_by_name(*page)
             from ok.ui.qt.settings.settings_page import SettingsPage
             return SettingsPage()
         self.setting_tab = LazyPage(settings_page)
@@ -294,6 +304,13 @@ class MainWindow(KitWindow):
             del self._pages[key]
             self.navigation.remove_item(key)
         self.stack.removeWidget(widget)
+
+    @property
+    def stackedWidget(self):
+        return self.stack
+
+    def switchTo(self, widget):
+        self.switch_to(widget)
 
     def switch_to(self, widget):
         if self.stack.indexOf(widget) < 0:
@@ -719,7 +736,7 @@ class MainWindow(KitWindow):
         # The run bar shows launch progress; failures open the connection settings.
         if error:
             alert_error(error, True)
-            self.run_bar.open_popover()
+            self.navigate_tab("start")
 
     def config_validation(self, message):
         title = self.tr('Error')
@@ -748,10 +765,14 @@ class MainWindow(KitWindow):
     def navigate_tab(self, index):
         logger.debug(f'navigate_tab {index}')
         if index == "start":
-            self.run_bar.open_popover()
+            if self.start_tab is not None:
+                self.switch_to(self.start_tab)
+            else:
+                self.run_bar.open_popover()
         elif index in ("onetime", "trigger") and self.tasks_page is not None:
             self.switch_to(self.tasks_page)
-            self.tasks_page.set_filter(index)
+            if hasattr(self.tasks_page, 'set_filter'):
+                self.tasks_page.set_filter(index)
         elif index == "schedule" and self.schedule_tab is not None:
             self.switch_to(self.schedule_tab)
         elif index == "log":
@@ -764,7 +785,9 @@ class MainWindow(KitWindow):
             self.switch_to(self.child_session_tab)
 
     def startup_task_tab(self):
-        """Return the Tasks page, falling back to imported plugin pages."""
+        """Prefer an app's start page, then tasks and imported plugin pages."""
+        if getattr(self, 'start_tab', None) is not None:
+            return self.start_tab
         if self.tasks_page is not None:
             return self.tasks_page
         if self.imported_tabs:
